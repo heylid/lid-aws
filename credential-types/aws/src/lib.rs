@@ -95,6 +95,7 @@ fn base_creds(cfg: &Config) -> Option<Credentials> {
         Config::Keys {
             access_key_id,
             secret_access_key,
+            ..
         }
         | Config::Role {
             access_key_id,
@@ -141,7 +142,7 @@ pub fn command<H: Host>(
     continuation: Option<&[u8]>,
 ) -> Step {
     match (name, continuation) {
-        ("connect" | "sign_in_again", Some(c)) => poll(h, name, c),
+        ("connect" | "sign_in_again", Some(c)) => poll(h, name, existing, c),
         ("connect", None) => {
             if existing.is_some() {
                 return Step::Error("connect is for a new credential".into());
@@ -197,8 +198,11 @@ fn stored(cfg: &Config, account: Option<String>, state: &State, expires_at: Opti
 }
 
 fn connect_keys<H: Host>(h: &mut H, red: &Redactor, cfg: &Config) -> Result<Step, Fail> {
+    let Config::Keys { partition, .. } = cfg else {
+        unreachable!()
+    };
     let creds = base_creds(cfg).expect("keys");
-    let account = sts::caller_account(h, red, &creds, &sts::endpoint("aws").map_err(Fail::Other)?)?;
+    let account = sts::caller_account(h, red, &creds, &sts::endpoint(partition).map_err(Fail::Other)?)?;
     Ok(Step::Store(stored(
         cfg,
         Some(account),
@@ -283,7 +287,7 @@ fn start_sso<H: Host>(h: &mut H, red: &Redactor, command: &str, sso: &SsoConfig)
     run(h).unwrap_or_else(|f| Step::Error(f.message()))
 }
 
-fn poll<H: Host>(h: &mut H, command: &str, continuation: &[u8]) -> Step {
+fn poll<H: Host>(h: &mut H, command: &str, existing: Option<&Stored>, continuation: &[u8]) -> Step {
     const INVALID: &str = "this sign-in is no longer valid; start again";
     if continuation.len() > MAX_CONTINUATION {
         return Step::Error(INVALID.into());
@@ -294,6 +298,16 @@ fn poll<H: Host>(h: &mut H, command: &str, continuation: &[u8]) -> Step {
     let cfg = Config::Sso(c.sso.clone());
     let revalidated = Config::from_values(&cfg.to_stored().0);
     if c.v != 1 || c.command != command || revalidated.as_ref() != Ok(&cfg) {
+        return Step::Error(INVALID.into());
+    }
+    // The continuation belongs to this call: `connect` has no credential yet; `sign_in_again`'s
+    // must be the credential the sign-in started from.
+    let bound = match (command, existing) {
+        ("connect", None) => true,
+        ("sign_in_again", Some(e)) => Config::from_stored(&e.fields, &e.secrets).as_ref() == Ok(&cfg),
+        _ => false,
+    };
+    if !bound {
         return Step::Error(INVALID.into());
     }
     let now = h.now();
@@ -393,9 +407,11 @@ pub fn refresh<H: Host>(h: &mut H, current: &Stored) -> Refreshed {
         }
         Err(Fail::Auth(m)) => Refreshed::NeedsReauth(m),
         Err(Fail::Other(m)) => {
-            // Nothing to store; the scheduler tries again, and `apply` refuses once the keys expire.
-            h.log(&red.clean(&format!("refresh failed: {m}"), 500));
-            Refreshed::Unchanged
+            // Transient: the host keeps the stored credential and retries with backoff; `apply`
+            // refuses once the keys expire.
+            let m = red.clean(&m, 500);
+            h.log(&format!("refresh failed: {m}"));
+            Refreshed::Failed(m)
         }
     }
 }
@@ -452,9 +468,35 @@ pub fn bedrock_target(host: &str) -> Result<(&'static str, String), String> {
     Ok(("bedrock", region.to_string()))
 }
 
+const NOT_A_LID_CALL: &str = "this credential signs only Bedrock's model calls and model lists";
+
+/// Only what Lid calls (contract amendment 2.2): `POST /model/<id>/(invoke|
+/// invoke-with-response-stream|converse|converse-stream)` with no query on `bedrock-runtime`, and
+/// `GET /foundation-models` and `GET /inference-profiles` on `bedrock`. The model id is one path
+/// segment (an ARN's `/` is sent as `%2F`).
+pub fn bedrock_call_allowed(url: &sigv4::Url, method: &str) -> Result<(), String> {
+    let ok = if url.host.starts_with("bedrock-runtime.") {
+        let parts: Vec<&str> = url.path.split('/').collect();
+        method == "POST"
+            && url.query.is_empty()
+            && parts.len() == 4
+            && parts[0].is_empty()
+            && parts[1] == "model"
+            && !parts[2].is_empty()
+            && matches!(
+                parts[3],
+                "invoke" | "invoke-with-response-stream" | "converse" | "converse-stream"
+            )
+    } else {
+        method == "GET" && matches!(url.path.as_str(), "/foundation-models" | "/inference-profiles")
+    };
+    if ok { Ok(()) } else { Err(NOT_A_LID_CALL.into()) }
+}
+
 pub fn apply<H: Host>(h: &mut H, req: &Request, current: &Stored) -> Result<Vec<(String, String)>, String> {
     let url = sigv4::parse_url(&req.url).map_err(String::from)?;
     let (service, region) = bedrock_target(&url.host)?;
+    bedrock_call_allowed(&url, &req.method)?;
     let hash = req.body_sha256.as_deref().ok_or("the request's body hash is missing")?;
     let cfg = Config::from_stored(&current.fields, &current.secrets)
         .map_err(|e| format!("the stored credential is invalid ({e})"))?;

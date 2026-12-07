@@ -47,11 +47,15 @@ On the shared laptop, run cargo through `lid-cargo` (`CARGO_CMD=lid-cargo script
 - **Imports:** the component may import only `lid:credential-type/host` (and `/types`). No
   WASI: don't switch the build to `wasm32-wasip2`, and don't add a dependency that needs an OS
   (randomness, clocks, files); a harness test checks the imports.
+- **Only what Lid calls:** `apply` signs Bedrock's model calls and model lists only
+  (`bedrock_call_allowed`); widening it is a contract change.
 - **Signing:** compared with `aws-sigv4` in the harness tests; a change to what is signed needs
   a case there.
 - **Stored data is a contract:** field names, modes, `state`'s JSON (`v: 1`) and the
   continuation are read by later versions. Changing them needs a version and a reader for the
   old form.
-- **wit/** changes come from lid-credentials only. **Releases:** tags `vX.Y.Z`, the crates'
+- **wit/** changes come from lid-credentials only (its CI compares the copies). **Releases:**
+  the build and tests run read-only; only the publish job holds a write token, and runs no
+  cargo. Tags `vX.Y.Z` on `main`, the crates'
   version bumped in the same PR; never rewrite a published tag (Lid pins its sha256).
 - CI runs on GitHub-hosted runners (public repository): never runs-on or self-hosted labels.

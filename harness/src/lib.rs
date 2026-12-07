@@ -432,6 +432,9 @@ impl Harness {
         match &step {
             Step::Store(s) => check_stored(s)?,
             Step::DeviceCode(d) if d.continuation.len() > MAX_CONTINUATION => bail!("continuation over the cap"),
+            Step::DeviceCode(d) if !shown_url_ok(&d.verification_url, &self.suffixes) => {
+                bail!("device code refused: the verification URL is not https under the type's suffixes")
+            }
             Step::Form((_, c)) if c.len() > MAX_CONTINUATION => bail!("continuation over the cap"),
             _ => {}
         }
@@ -567,6 +570,18 @@ impl Raw {
         f.call(&mut store, ())?;
         Ok(())
     }
+}
+
+/// A URL shown to the user (a device code's verification URL): https, port 443, a DNS name
+/// under the type's suffixes.
+pub fn shown_url_ok(u: &str, suffixes: &[String]) -> bool {
+    url::Url::parse(u).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_none()
+            && matches!(u.host(), Some(url::Host::Domain(d)) if under_suffix(d, suffixes))
+    })
 }
 
 fn values_size(v: &[(String, String)]) -> usize {

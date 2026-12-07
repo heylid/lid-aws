@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use crate::bindings::lid::credential_type::types::{Field, FieldKind};
 
 pub const MODES: &[&str] = &["keys", "role", "sso"];
+pub const PARTITIONS: &[&str] = &["aws", "aws-us-gov"];
+pub const DEFAULT_PARTITION: &str = "aws";
 
 /// A field and its check. The check gets a value the length limit has already passed.
 pub struct Spec {
@@ -17,7 +19,7 @@ pub struct Spec {
     pub max_length: u32,
     pub pattern: Option<&'static str>,
     pub options: &'static [&'static str],
-    pub shown_when: Option<(&'static str, &'static str)>,
+    pub shown_when: Option<(&'static str, &'static [&'static str])>,
     pub check: fn(&str) -> bool,
     /// What the value must be, for an error message (never the value itself).
     pub rule: &'static str,
@@ -47,6 +49,10 @@ pub fn is_region(s: &str) -> bool {
         && parts[1..parts.len() - 1]
             .iter()
             .all(|p| !p.is_empty() && all(p, |b| b.is_ascii_lowercase()))
+}
+
+fn is_partition(s: &str) -> bool {
+    PARTITIONS.contains(&s)
 }
 
 fn is_mode(s: &str) -> bool {
@@ -142,7 +148,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 20,
         pattern: Some("^(AKIA|ASIA)[A-Z0-9]{16}$"),
         options: &[],
-        shown_when: None,
+        shown_when: Some(("mode", &["keys", "role"])),
         check: is_access_key_id,
         rule: "20 characters starting with AKIA or ASIA",
     },
@@ -154,9 +160,21 @@ pub const SPECS: &[Spec] = &[
         max_length: 40,
         pattern: Some("^[A-Za-z0-9/+]{40}$"),
         options: &[],
-        shown_when: None,
+        shown_when: Some(("mode", &["keys", "role"])),
         check: is_secret_access_key,
         rule: "40 characters",
+    },
+    Spec {
+        name: "partition",
+        label: "AWS partition (optional, default aws)",
+        kind: FieldKind::Select,
+        required: false,
+        max_length: 10,
+        pattern: Some("^(aws|aws-us-gov)$"),
+        options: PARTITIONS,
+        shown_when: Some(("mode", &["keys"])),
+        check: is_partition,
+        rule: "aws or aws-us-gov",
     },
     Spec {
         name: "role_arn",
@@ -166,7 +184,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 600,
         pattern: Some(r"^arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]{1,512}$"),
         options: &[],
-        shown_when: Some(("mode", "role")),
+        shown_when: Some(("mode", &["role"])),
         check: is_role_arn,
         rule: "an IAM role ARN (arn:aws:iam::<account>:role/<name>)",
     },
@@ -178,7 +196,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 1224,
         pattern: Some(r"^[A-Za-z0-9_+=,.@:/-]{2,1224}$"),
         options: &[],
-        shown_when: Some(("mode", "role")),
+        shown_when: Some(("mode", &["role"])),
         check: is_external_id,
         rule: "2 to 1224 characters of letters, digits and _+=,.@:/-",
     },
@@ -190,7 +208,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 64,
         pattern: Some(r"^[A-Za-z0-9_+=,.@-]{2,64}$"),
         options: &[],
-        shown_when: Some(("mode", "role")),
+        shown_when: Some(("mode", &["role"])),
         check: is_session_name,
         rule: "2 to 64 characters of letters, digits and _+=,.@-",
     },
@@ -202,7 +220,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 100,
         pattern: Some(r"^https://[a-z0-9][a-z0-9-]{0,62}\.awsapps\.com/start/?$"),
         options: &[],
-        shown_when: Some(("mode", "sso")),
+        shown_when: Some(("mode", &["sso"])),
         check: is_start_url,
         rule: "https://<name>.awsapps.com/start",
     },
@@ -214,7 +232,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 32,
         pattern: Some(REGION_PATTERN),
         options: &[],
-        shown_when: Some(("mode", "sso")),
+        shown_when: Some(("mode", &["sso"])),
         check: is_region,
         rule: "an AWS region such as us-east-1",
     },
@@ -226,7 +244,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 12,
         pattern: Some("^[0-9]{12}$"),
         options: &[],
-        shown_when: Some(("mode", "sso")),
+        shown_when: Some(("mode", &["sso"])),
         check: is_account_id,
         rule: "12 digits",
     },
@@ -238,7 +256,7 @@ pub const SPECS: &[Spec] = &[
         max_length: 64,
         pattern: Some(r"^[A-Za-z0-9_+=,.@-]{1,64}$"),
         options: &[],
-        shown_when: Some(("mode", "sso")),
+        shown_when: Some(("mode", &["sso"])),
         check: is_role_name,
         rule: "1 to 64 characters of letters, digits and _+=,.@-",
     },
@@ -255,7 +273,9 @@ pub fn metadata_fields() -> Vec<Field> {
             max_length: s.max_length,
             pattern: s.pattern.map(Into::into),
             options: s.options.iter().map(|o| o.to_string()).collect(),
-            shown_when: s.shown_when.map(|(a, b)| (a.into(), b.into())),
+            shown_when: s
+                .shown_when
+                .map(|(a, b)| (a.into(), b.iter().map(|v| v.to_string()).collect())),
         })
         .collect()
 }
@@ -289,6 +309,8 @@ pub enum Config {
     Keys {
         access_key_id: String,
         secret_access_key: String,
+        /// `aws` or `aws-us-gov`: where `GetCallerIdentity` is asked.
+        partition: String,
     },
     Role {
         access_key_id: String,
@@ -316,7 +338,7 @@ pub const DEFAULT_SESSION_NAME: &str = "lid";
 /// Which fields each mode takes (beyond `mode`).
 fn mode_fields(mode: &str) -> &'static [&'static str] {
     match mode {
-        "keys" => &["access_key_id", "secret_access_key"],
+        "keys" => &["access_key_id", "secret_access_key", "partition"],
         "role" => &[
             "access_key_id",
             "secret_access_key",
@@ -329,7 +351,7 @@ fn mode_fields(mode: &str) -> &'static [&'static str] {
 }
 
 fn optional(name: &str) -> bool {
-    matches!(name, "external_id" | "session_name")
+    matches!(name, "external_id" | "session_name" | "partition")
 }
 
 impl Config {
@@ -361,11 +383,17 @@ impl Config {
                 return Err(format!("{k}: required with mode {mode}"));
             }
         }
+        if map.get("access_key_id").is_some_and(|k| k.starts_with("ASIA")) {
+            return Err("access_key_id: temporary (ASIA) keys need a session token, which this credential does not take; use long-term (AKIA) keys, or a role".into());
+        }
         let get = |k: &str| map.get(k).map(|v| v.to_string()).unwrap_or_default();
         Ok(match mode {
             "keys" => Config::Keys {
                 access_key_id: get("access_key_id"),
                 secret_access_key: get("secret_access_key"),
+                partition: map
+                    .get("partition")
+                    .map_or(DEFAULT_PARTITION.to_string(), |v| v.to_string()),
             },
             "role" => Config::Role {
                 access_key_id: get("access_key_id"),
@@ -419,8 +447,10 @@ impl Config {
             Config::Keys {
                 access_key_id,
                 secret_access_key,
+                partition,
             } => {
                 fields.push(("access_key_id".into(), access_key_id.clone()));
+                fields.push(("partition".into(), partition.clone()));
                 secrets.push(("secret_access_key".into(), secret_access_key.clone()));
             }
             Config::Role {
@@ -471,9 +501,36 @@ mod tests {
             .unwrap(),
             Config::Keys {
                 access_key_id: AK.into(),
-                secret_access_key: SK.into()
+                secret_access_key: SK.into(),
+                partition: "aws".into(),
             }
         );
+        let gov = Config::from_values(&v(&[
+            ("mode", "keys"),
+            ("access_key_id", AK),
+            ("secret_access_key", SK),
+            ("partition", "aws-us-gov"),
+        ]))
+        .unwrap();
+        let (fields, secrets) = gov.to_stored();
+        assert_eq!(Config::from_stored(&fields, &secrets).unwrap(), gov);
+        // Stored before `partition` existed: the default.
+        let old = v(&[("mode", "keys"), ("access_key_id", AK)]);
+        assert!(
+            matches!(Config::from_stored(&old, &v(&[("secret_access_key", SK)])).unwrap(), Config::Keys { partition, .. } if partition == "aws")
+        );
+        for mode in ["keys", "role"] {
+            let mut values = v(&[
+                ("mode", mode),
+                ("access_key_id", "ASIAIOSFODNN7EXAMPLE"),
+                ("secret_access_key", SK),
+            ]);
+            if mode == "role" {
+                values.push(("role_arn".into(), "arn:aws:iam::123456789012:role/lid".into()));
+            }
+            let e = Config::from_values(&values).unwrap_err();
+            assert!(e.contains("ASIA"), "{e}");
+        }
         let role = Config::from_values(&v(&[
             ("mode", "role"),
             ("access_key_id", AK),

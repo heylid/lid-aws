@@ -11,11 +11,13 @@ use crate::xml::leaf;
 pub const SESSION_SECONDS: u64 = 3600;
 const MAX_TOKEN: usize = 8192;
 
-/// STS's endpoint and signing region for an ARN partition: the global endpoint for `aws`; the
-/// partition's own for `aws-us-gov`. Others (`aws-cn` is not under `.amazonaws.com`) are refused.
+/// STS's endpoint and signing region for a partition: `sts.us-east-1.amazonaws.com` for `aws` (a
+/// regional endpoint: its session tokens are valid in every region, opt-in ones included, unlike
+/// the global endpoint's; always active), `sts.us-gov-west-1.amazonaws.com` for `aws-us-gov`.
+/// Others (`aws-cn` is not under `.amazonaws.com`) are refused (contract amendment 2.1).
 pub fn endpoint(partition: &str) -> Result<(String, String), String> {
     match partition {
-        "aws" => Ok(("sts.amazonaws.com".into(), "us-east-1".into())),
+        "aws" => Ok(("sts.us-east-1.amazonaws.com".into(), "us-east-1".into())),
         "aws-us-gov" => Ok(("sts.us-gov-west-1.amazonaws.com".into(), "us-gov-west-1".into())),
         p => Err(format!(
             "the AWS partition {} is not supported",
@@ -99,11 +101,18 @@ fn error(red: &Redactor, what: &str, r: &HttpResp) -> Fail {
         text.push_str(": ");
         text.push_str(&message);
     }
-    let throttled = matches!(
+    // Retrying may help: throttling, a clock off (the host's or AWS's), the identity provider
+    // unreachable. Everything else in 4xx is AWS refusing the credential.
+    let retryable = matches!(
         code.as_str(),
-        "Throttling" | "ThrottlingException" | "RequestLimitExceeded"
-    );
-    if transient(r.status) || throttled || !(400..500).contains(&r.status) {
+        "Throttling"
+            | "ThrottlingException"
+            | "RequestLimitExceeded"
+            | "RequestExpired"
+            | "RequestTimeTooSkewed"
+            | "IDPCommunicationError"
+    ) || (code == "SignatureDoesNotMatch" && message.to_ascii_lowercase().contains("expired"));
+    if transient(r.status) || retryable || !(400..500).contains(&r.status) {
         Fail::Other(text)
     } else {
         Fail::Auth(text)

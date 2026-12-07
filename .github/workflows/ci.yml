@@ -1,6 +1,7 @@
 # lid-aws' CI: fmt, clippy (host and wasm), the component's build, the tests (the component in
-# the harness), the reproducibility check (two builds, same sha256), and wit/ against
-# lid-credentials'.
+# the harness), and the reproducibility check (two builds, same sha256). wit/ is compared with
+# lid-credentials' from lid-credentials' CI (contract amendment 1.6); scripts/check-wit.sh is the
+# local check.
 #
 # Runners: GitHub-hosted. This repository is public, so it must not use heylid's self-hosted or
 # runs-on runners (a fork's pull request would run on them).
@@ -24,6 +25,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # rust-toolchain.toml pins the toolchain, its components and the wasm target.
       - name: Toolchain
@@ -56,38 +59,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
       # No cache: each build starts from nothing.
       - run: scripts/repro.sh
-
-  # lid-credentials is private: this needs a read-only token for it (the secret
-  # LID_CREDENTIALS_READ_TOKEN: a fine-grained token with Contents read on heylid/lid-credentials
-  # only). Until the repository variable WIT_CHECK is `true`, a missing token skips the check
-  # with a warning; after, it fails. A fork's pull request gets no secrets and is skipped.
-  wit:
-    name: wit/ matches lid-credentials'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Compare
-        env:
-          GH_TOKEN: ${{ secrets.LID_CREDENTIALS_READ_TOKEN }}
-          WIT_CHECK: ${{ vars.WIT_CHECK }}
-          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            if [ "$FORK" = true ]; then
-              echo "::notice::a fork's pull request: wit/ is not compared"
-              exit 0
-            fi
-            if [ "$WIT_CHECK" = true ]; then
-              echo "::error::the secret LID_CREDENTIALS_READ_TOKEN is missing"
-              exit 1
-            fi
-            echo "::warning::wit/ not compared with lid-credentials': the secret LID_CREDENTIALS_READ_TOKEN is not set"
-            exit 0
-          fi
-          scripts/check-wit.sh "$BRANCH"

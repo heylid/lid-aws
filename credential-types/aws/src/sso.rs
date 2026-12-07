@@ -151,24 +151,19 @@ pub fn register_client<H: Host>(h: &mut H, red: &Redactor, region: &str) -> Resu
     })
 }
 
-/// A verification URL the user may be sent to (it is shown, never fetched): https, no port or
-/// user info, a host under `.amazonaws.com` or `.awsapps.com`, printable ASCII. A fragment is
-/// allowed (IAM Identity Center's own pages use one).
-pub fn verification_url_ok(u: &str) -> bool {
-    let Some(rest) = u.strip_prefix("https://") else {
+/// A verification URL the user may be sent to (it is shown, never fetched): exactly
+/// `https://device.sso.<region>.amazonaws.com`, then nothing, a path or a query; no port, user
+/// info or fragment; printable ASCII (contract amendment 2.3).
+pub fn verification_url_ok(u: &str, region: &str) -> bool {
+    let prefix = format!("https://device.sso.{region}.amazonaws.com");
+    let Some(rest) = u.strip_prefix(&prefix) else {
         return false;
     };
-    let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    let host_ok = host.ends_with(".amazonaws.com") || host.ends_with(".awsapps.com");
-    u.len() <= 2048
-        && host_ok
-        && host.split('.').all(|l| {
-            !l.is_empty()
-                && l.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+    crate::fields::is_region(region)
+        && u.len() <= 2048
+        && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
         && u.bytes().all(|b| {
-            b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^')
+            b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^' | b'#')
         })
 }
 
@@ -197,13 +192,13 @@ pub fn start_device<H: Host>(
     }
     let d: R = parse(WHAT, &r)?;
     let url = match d.verification_uri_complete {
-        Some(u) if verification_url_ok(&u) => u,
+        Some(u) if verification_url_ok(&u, region) => u,
         _ => d.verification_uri,
     };
     let user_code_ok = !d.user_code.is_empty()
         && d.user_code.len() <= 64
         && d.user_code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if !token_ok(&d.device_code) || !user_code_ok || !verification_url_ok(&url) || d.expires_in == 0 {
+    if !token_ok(&d.device_code) || !user_code_ok || !verification_url_ok(&url, region) || d.expires_in == 0 {
         return Err(unreadable(WHAT));
     }
     Ok(Device {

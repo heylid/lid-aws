@@ -13,13 +13,15 @@ credential never enters a sandbox. A credential is one of:
 
 | Mode | You give | Lid signs with |
 |---|---|---|
-| `keys` | an access key ID and secret access key | those keys |
+| `keys` | a long-term access key ID (`AKIA…`) and secret access key; the partition (`aws`, or `aws-us-gov`) | those keys |
 | `role` | the keys and a role ARN (optional external ID and session name) | the role's temporary keys, from STS `AssumeRole`, renewed before they expire |
 | `sso` | your IAM Identity Center start URL and region, an account ID and a role (permission set) | the role's temporary keys, after you sign in with a device code; renewed with the sign-in's refresh token |
 
 Connecting checks the credential (`sts:GetCallerIdentity`) and shows its account ID. The type
-signs requests to `bedrock-runtime.<region>.amazonaws.com` and `bedrock.<region>.amazonaws.com`
-only; any other host is refused. The details (requests, renewal, errors, limits) are in
+signs only what Lid calls: model calls (`POST /model/<id>/invoke`, `invoke-with-response-stream`,
+`converse`, `converse-stream`) on `bedrock-runtime.<region>.amazonaws.com`, and the model lists
+(`GET /foundation-models`, `/inference-profiles`) on `bedrock.<region>.amazonaws.com`; anything
+else is refused. The details (requests, renewal, errors, limits) are in
 [`docs/aws.md`](docs/aws.md).
 
 What the IAM identity needs: `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream`
@@ -67,16 +69,17 @@ signer) for Bedrock and STS requests, and STS and IAM Identity Center are fakes,
 hostile answers (huge, malformed, redirects, errors echoing a secret).
 
 **CI** (`.github/workflows/ci.yml`, GitHub-hosted runners: this repository is public): fmt,
-clippy, the build, the tests, the reproducibility check, and the `wit` job. The `wit` job reads
-lid-credentials (private) with the secret `LID_CREDENTIALS_READ_TOKEN` (a fine-grained token,
-Contents read on `heylid/lid-credentials` only); while the repository variable `WIT_CHECK` is
-not `true`, a missing token only warns.
+clippy, the build, the tests and the reproducibility check. `wit/` is compared with
+lid-credentials' from lid-credentials' CI, which can read this public repository;
+`scripts/check-wit.sh` is the same check, run by hand.
 
 ## Releases
 
 Push a tag `vX.Y.Z` matching the version in `credential-types/*/Cargo.toml`.
-`.github/workflows/release.yml` builds twice from scratch and compares, runs the tests on the
-result, and publishes a release with `aws-X.Y.Z.wasm` and `SHA256SUMS`. Lid's credential service
+The tagged commit must be on `main`. `.github/workflows/release.yml` builds twice from scratch
+and compares, and runs the tests on the result, in a read-only job (no token on disk); a second
+job, which runs no build, checks `SHA256SUMS` and publishes a release with `aws-X.Y.Z.wasm` and
+`SHA256SUMS`. Lid's credential service
 pins the release's URL and sha256 (`credential-types.toml` in lid-credentials); a new release
 reaches Lid only through a reviewed bump there.
 

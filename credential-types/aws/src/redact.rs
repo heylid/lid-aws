@@ -1,6 +1,7 @@
 //! Messages that leave the type: an upstream's text is cut to a known field, at most 200
-//! characters, printable only, with every secret the type knows (and its base64 and URL-encoded
-//! forms) replaced by `[redacted]` (contract §1.7; the host redacts again).
+//! characters, printable only, with every secret the type knows replaced by `[redacted]`, also in
+//! its base64 (padded or not, standard or URL-safe) and URL-encoded (`%XX` or `%xx`) forms
+//! (contract §1.7; the host redacts again).
 
 use crate::util::{base64, uri_encode};
 
@@ -16,10 +17,17 @@ impl Redactor {
         if secret.len() < 4 {
             return;
         }
+        let b64 = base64(secret.as_bytes());
+        let b64url = b64.replace('+', "-").replace('/', "_");
+        let url = uri_encode(secret.as_bytes(), false);
         for form in [
             secret.to_string(),
-            base64(secret.as_bytes()),
-            uri_encode(secret.as_bytes(), false),
+            b64.trim_end_matches('=').to_string(),
+            b64url.trim_end_matches('=').to_string(),
+            b64,
+            b64url,
+            lower_escapes(&url),
+            url,
         ] {
             if !self.secrets.contains(&form) {
                 self.secrets.push(form);
@@ -48,6 +56,24 @@ impl Redactor {
     }
 }
 
+/// `%2F` → `%2f`: the same escape, as some encoders write it.
+fn lower_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut after = 0;
+    for c in s.chars() {
+        if after > 0 {
+            out.push(c.to_ascii_lowercase());
+            after -= 1;
+        } else {
+            if c == '%' {
+                after = 2;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +88,27 @@ mod tests {
             r.clean(msg, 500),
             "key [redacted] b64 [redacted] url [redacted] abc end"
         );
+        // Every other form: unpadded, URL-safe, lower-case escapes.
+        let secret = "k>?~x/secre";
+        let mut r2 = Redactor::default();
+        r2.add(secret);
+        let b64 = base64(secret.as_bytes());
+        assert!(b64.contains('/'), "{b64}");
+        assert!(b64.ends_with('='), "{b64}");
+        let url = uri_encode(secret.as_bytes(), false);
+        for form in [
+            b64.clone(),
+            b64.trim_end_matches('=').to_string(),
+            b64.replace('+', "-").replace('/', "_"),
+            b64.replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string(),
+            lower_escapes(&url),
+            url,
+        ] {
+            assert_eq!(r2.clean(&format!("x {form} y"), 500), "x [redacted] y", "{form}");
+        }
         assert_eq!(
             r.clean(&"x".repeat(300), UPSTREAM_MAX).chars().count(),
             UPSTREAM_MAX + 1
