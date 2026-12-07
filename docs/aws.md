@@ -6,9 +6,13 @@ the epoch, from the host's `now()`.
 
 ## Metadata
 
-- Slug `aws`; host suffixes `.amazonaws.com`; headers `authorization`, `x-amz-date`,
+- Slug `aws`; host patterns (contract amendment 3.1; `*` is exactly one DNS label)
+  `bedrock-runtime.*.amazonaws.com`, `bedrock.*.amazonaws.com`, `sts.*.amazonaws.com`,
+  `oidc.*.amazonaws.com`, `portal.sso.*.amazonaws.com`, `device.sso.*.amazonaws.com`: the host
+  lets the credential and the type's requests reach only these (not S3 buckets, API Gateway or
+  `ec2-…` names, which customers control); headers `authorization`, `x-amz-date`,
   `x-amz-security-token`, `x-amz-content-sha256` (declared; the last is never set today);
-  `body-hash: true`; delivery `proxy`.
+  `body-hash: true`; delivery `proxy`; `on-response: false` (the host never calls it).
 - Commands: `connect` (new credential) and `sign_in_again` (existing: runs `connect` again from
   the stored settings, for a credential in `needs_reauth`).
 - Fields, each with a pattern the host checks and the same check in the type:
@@ -116,7 +120,7 @@ endpoint, whose session tokens are valid in every region, opt-in ones included (
 
 ## `on-response`
 
-`allow`.
+Not called (`on-response: false`); the export answers `allow`.
 
 ## Errors, logs and limits
 

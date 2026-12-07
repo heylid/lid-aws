@@ -186,7 +186,18 @@ fn role_stored(expires: u64) -> Stored {
 fn metadata_is_the_contracts() {
     let (m, _) = harness().metadata().unwrap();
     assert_eq!(m.slug, "aws");
-    assert_eq!(m.host_suffixes, vec![".amazonaws.com"]);
+    assert_eq!(
+        m.host_patterns,
+        vec![
+            "bedrock-runtime.*.amazonaws.com",
+            "bedrock.*.amazonaws.com",
+            "sts.*.amazonaws.com",
+            "oidc.*.amazonaws.com",
+            "portal.sso.*.amazonaws.com",
+            "device.sso.*.amazonaws.com"
+        ]
+    );
+    assert!(!m.on_response);
     assert_eq!(
         m.headers,
         vec![

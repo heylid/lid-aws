@@ -9,13 +9,14 @@
 //!   `trap_on_grow_failure`, and instances, tables and memories at one above what the component
 //!   needs (measured at load); deadlines of 50 ms (`apply`, `on-response`) and 10 s (`command`,
 //!   `refresh`) of wasm time: waits in `http-request` don't count.
-//! - **`http-request`** (only in `command` and `refresh`): https, port 443, a host under one of the
-//!   type's suffixes (dot boundary), not an IP literal, resolving to a public address, at most 8
-//!   per call, a 64 KiB request body, a 1 MiB answer, no redirects followed. The network is a fake
-//!   ([`Net`]).
-//! - **Caps on what comes back:** headers from `apply` (declared in the metadata, never `host`,
-//!   `content-length`, `transfer-encoding`, `connection`; 16 KiB), `state` 64 KiB, a continuation
-//!   16 KiB, the log 4 KiB per call; values in 256 KiB.
+//! - **`http-request`** (only in `command` and `refresh`): https, port 443, a host matching one of
+//!   the type's host patterns (one `*` = one DNS label; lower-case, no trailing dot, not an IP
+//!   literal), resolving to a public address, no forbidden header (amendment 3.3), at most 8 per
+//!   call, a 64 KiB request body, a 1 MiB answer, no redirects followed. The network is a fake
+//!   ([`Net`]). A device code's verification URL must match the patterns too.
+//! - **Caps on what comes back:** headers from `apply` (declared in the metadata, never a
+//!   forbidden header of amendment 3.3; 16 KiB), `state` 64 KiB, a continuation 16 KiB, the log
+//!   4 KiB per call; values in 256 KiB.
 //!
 //! This is a test harness: typehost itself is lid-credentials'. Keep the two in step.
 
@@ -59,7 +60,21 @@ pub const MAX_STATE: usize = 64 << 10;
 pub const MAX_HEADERS: usize = 16 << 10;
 pub const MAX_CONTINUATION: usize = 16 << 10;
 pub const MAX_LOG: usize = 4 << 10;
-pub const FORBIDDEN_HEADERS: &[&str] = &["host", "content-length", "transfer-encoding", "connection"];
+/// With the prefixes `proxy-`, `x-forwarded-` and `x-lid-` ([`forbidden_header`]).
+pub const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "keep-alive",
+    "cookie",
+    "forwarded",
+    "x-real-ip",
+];
 
 /// Answers a request that passed the host's checks.
 pub type Responder = Box<dyn FnMut(&HttpReq) -> Result<HttpResp, String> + Send>;
@@ -91,7 +106,7 @@ pub struct Trace {
 pub struct HostState {
     limits: StoreLimits,
     now: u64,
-    suffixes: Vec<String>,
+    patterns: Vec<String>,
     net: Option<Net>,
     trace: Trace,
     log_bytes: usize,
@@ -159,15 +174,32 @@ pub fn non_public(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether `host` is under one of the suffixes, with a dot boundary (§3.2).
-pub fn under_suffix(host: &str, suffixes: &[String]) -> bool {
-    suffixes
-        .iter()
-        .any(|s| s.starts_with('.') && host.len() > s.len() && host.ends_with(s.as_str()))
+/// Whether `host` matches one of the type's host patterns (contract amendment 3.1): a full
+/// host name in which a `*` label matches exactly one DNS label (`[a-z0-9-]{1,63}`). The host
+/// must be lower-case, without a trailing dot, and not an IP literal.
+pub fn matches_pattern(host: &str, patterns: &[String]) -> bool {
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if host.ends_with('.') || host.parse::<IpAddr>().is_ok() || !host.split('.').all(label) {
+        return false;
+    }
+    patterns.iter().any(|p| {
+        let (hl, pl): (Vec<&str>, Vec<&str>) = (host.split('.').collect(), p.split('.').collect());
+        hl.len() == pl.len() && hl.iter().zip(&pl).all(|(h, p)| *p == "*" || h == p)
+    })
+}
+
+/// A header a type may never set, in `apply` or `http-request` (contract amendment 3.3).
+pub fn forbidden_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    FORBIDDEN_HEADERS.contains(&n.as_str()) || ["proxy-", "x-forwarded-", "x-lid-"].iter().any(|p| n.starts_with(p))
 }
 
 /// The host's checks on one `http-request` (§1.5), before anything is sent.
-pub fn check_request(req: &HttpReq, suffixes: &[String], resolve: &dyn Fn(&str) -> IpAddr) -> Result<(), String> {
+pub fn check_request(req: &HttpReq, patterns: &[String], resolve: &dyn Fn(&str) -> IpAddr) -> Result<(), String> {
     let url = url::Url::parse(&req.url).map_err(|_| "refused: not a URL".to_string())?;
     if url.scheme() != "https" {
         return Err("refused: not https".into());
@@ -182,7 +214,7 @@ pub fn check_request(req: &HttpReq, suffixes: &[String], resolve: &dyn Fn(&str) 
         Some(url::Host::Domain(d)) => d.to_ascii_lowercase(),
         _ => return Err("refused: not a DNS name".into()),
     };
-    if !under_suffix(&host, suffixes) {
+    if !matches_pattern(&host, patterns) {
         return Err("refused: host not allowed for this type".into());
     }
     if non_public(resolve(&host)) {
@@ -204,7 +236,7 @@ pub fn check_request(req: &HttpReq, suffixes: &[String], resolve: &dyn Fn(&str) 
         {
             return Err("refused: header".into());
         }
-        if FORBIDDEN_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
+        if forbidden_header(k) {
             return Err("refused: header".into());
         }
     }
@@ -219,7 +251,7 @@ impl HostState {
         if self.trace.requests.len() >= MAX_REQUESTS {
             return Err("refused: too many requests".into());
         }
-        check_request(req, &self.suffixes, &*net.resolve)?;
+        check_request(req, &self.patterns, &*net.resolve)?;
         let resp = (net.respond)(req)?;
         if resp.body.len() > MAX_RESPONSE_BODY {
             return Err("response too large".into());
@@ -286,7 +318,7 @@ pub struct Harness {
     engine: Engine,
     pre: bindings::CredentialTypePre<HostState>,
     needs: Needs,
-    suffixes: Vec<String>,
+    patterns: Vec<String>,
     headers: Vec<String>,
     ticker: Ticker,
 }
@@ -322,13 +354,13 @@ impl Harness {
                 tables: 1000,
                 memories: 1000,
             },
-            suffixes: Vec::new(),
+            patterns: Vec::new(),
             headers: Vec::new(),
             ticker,
         };
         h.needs = h.probe()?;
         let (meta, _) = h.metadata()?;
-        h.suffixes = meta.host_suffixes.clone();
+        h.patterns = meta.host_patterns.clone();
         h.headers = meta.headers.clone();
         Ok(h)
     }
@@ -372,7 +404,7 @@ impl Harness {
             deadline_ms,
             net,
             now,
-            self.suffixes.clone(),
+            self.patterns.clone(),
         )
     }
 
@@ -432,8 +464,8 @@ impl Harness {
         match &step {
             Step::Store(s) => check_stored(s)?,
             Step::DeviceCode(d) if d.continuation.len() > MAX_CONTINUATION => bail!("continuation over the cap"),
-            Step::DeviceCode(d) if !shown_url_ok(&d.verification_url, &self.suffixes) => {
-                bail!("device code refused: the verification URL is not https under the type's suffixes")
+            Step::DeviceCode(d) if !shown_url_ok(&d.verification_url, &self.patterns) => {
+                bail!("device code refused: the verification URL is not https on one of the type's host patterns")
             }
             Step::Form((_, c)) if c.len() > MAX_CONTINUATION => bail!("continuation over the cap"),
             _ => {}
@@ -472,7 +504,7 @@ impl Harness {
                 bail!("apply returned too many header bytes");
             }
             for (k, v) in headers {
-                if FORBIDDEN_HEADERS.contains(&k.as_str()) || !self.headers.contains(k) {
+                if forbidden_header(k) || !self.headers.contains(k) {
                     bail!("apply set a header it may not set: {k}");
                 }
                 if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
@@ -498,7 +530,7 @@ fn new_store(
     deadline_ms: u64,
     net: Option<Net>,
     now: u64,
-    suffixes: Vec<String>,
+    patterns: Vec<String>,
 ) -> Store<HostState> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(MEMORY)
@@ -513,7 +545,7 @@ fn new_store(
         HostState {
             limits,
             now,
-            suffixes,
+            patterns,
             net,
             trace: Trace::default(),
             log_bytes: 0,
@@ -573,14 +605,14 @@ impl Raw {
 }
 
 /// A URL shown to the user (a device code's verification URL): https, port 443, a DNS name
-/// under the type's suffixes.
-pub fn shown_url_ok(u: &str, suffixes: &[String]) -> bool {
+/// matching one of the type's host patterns.
+pub fn shown_url_ok(u: &str, patterns: &[String]) -> bool {
     url::Url::parse(u).is_ok_and(|u| {
         u.scheme() == "https"
             && u.username().is_empty()
             && u.password().is_none()
             && u.port().is_none()
-            && matches!(u.host(), Some(url::Host::Domain(d)) if under_suffix(d, suffixes))
+            && matches!(u.host(), Some(url::Host::Domain(d)) if matches_pattern(d, patterns))
     })
 }
 

@@ -3,7 +3,7 @@
 
 use std::{net::IpAddr, time::Instant};
 
-use lid_aws_harness::{HttpReq, Needs, Raw, check_request, non_public, under_suffix};
+use lid_aws_harness::{HttpReq, Needs, Raw, check_request, matches_pattern, non_public, shown_url_ok};
 
 const NEEDS: Needs = Needs {
     instances: 1,
@@ -101,12 +101,24 @@ fn req(url: &str) -> HttpReq {
     }
 }
 
+/// The `aws` type's patterns (amendment 3.1).
+fn patterns() -> Vec<String> {
+    aws::HOST_PATTERNS.iter().map(|p| p.to_string()).collect()
+}
+
 #[test]
 fn the_network_checks() {
-    let suffixes = vec![".amazonaws.com".to_string()];
+    let patterns = patterns();
     let public = |_: &str| IpAddr::from([52, 94, 236, 248]);
-    assert!(check_request(&req("https://sts.amazonaws.com/"), &suffixes, &public).is_ok());
-    assert!(check_request(&req("https://sts.amazonaws.com:443/"), &suffixes, &public).is_ok());
+    for good in [
+        "https://sts.us-east-1.amazonaws.com/",
+        "https://sts.us-east-1.amazonaws.com:443/",
+        "https://oidc.eu-west-1.amazonaws.com/token",
+        "https://portal.sso.eu-west-1.amazonaws.com/federation/credentials",
+        "https://STS.US-EAST-1.amazonaws.com/",
+    ] {
+        assert!(check_request(&req(good), &patterns, &public).is_ok(), "{good}");
+    }
     for bad in [
         "http://169.254.169.254/",
         "https://169.254.169.254/",
@@ -114,25 +126,83 @@ fn the_network_checks() {
         "https://localhost.amazonaws.com.evil.example/",
         "https://amazonaws.com/",
         "https://evilamazonaws.com/",
-        "http://sts.amazonaws.com/",
-        "https://sts.amazonaws.com:8443/",
-        "https://user:pw@sts.amazonaws.com/",
+        "http://sts.us-east-1.amazonaws.com/",
+        "https://sts.us-east-1.amazonaws.com:8443/",
+        "https://user:pw@sts.us-east-1.amazonaws.com/",
         "https://[::1]/",
+        // Pattern misses: names customers control under .amazonaws.com, the global STS (no
+        // label where `*` is), two labels where one `*` is, a trailing dot.
+        "https://my-bucket.s3.amazonaws.com/",
+        "https://attacker-bucket.s3.us-east-1.amazonaws.com/",
+        "https://ec2-1-2-3-4.compute-1.amazonaws.com/",
+        "https://abc123.execute-api.us-east-1.amazonaws.com/",
+        "https://sts.amazonaws.com/",
+        "https://sts.evil.us-east-1.amazonaws.com/",
+        "https://bedrock.a.b.amazonaws.com/",
+        "https://portal.sso.x.y.amazonaws.com/",
+        "https://sts.us-east-1.amazonaws.com./",
     ] {
-        assert!(check_request(&req(bad), &suffixes, &public).is_err(), "{bad}");
+        assert!(check_request(&req(bad), &patterns, &public).is_err(), "{bad}");
     }
     let private = |_: &str| IpAddr::from([10, 0, 0, 1]);
-    assert!(check_request(&req("https://internal.amazonaws.com/"), &suffixes, &private).is_err());
-    let mut big = req("https://sts.amazonaws.com/");
+    assert!(check_request(&req("https://sts.internal.amazonaws.com/"), &patterns, &private).is_err());
+    let mut big = req("https://sts.us-east-1.amazonaws.com/");
     big.body = vec![0; 64 * 1024 + 1];
-    assert!(check_request(&big, &suffixes, &public).is_err());
-    let mut host = req("https://sts.amazonaws.com/");
-    host.headers.push(("Host".into(), "evil.example".into()));
-    assert!(check_request(&host, &suffixes, &public).is_err());
+    assert!(check_request(&big, &patterns, &public).is_err());
+    for h in [
+        "Host",
+        "Cookie",
+        "Forwarded",
+        "X-Forwarded-For",
+        "X-Real-IP",
+        "Proxy-Authorization",
+        "X-Lid-Sandbox",
+        "TE",
+        "Upgrade",
+        "Expect",
+    ] {
+        let mut r = req("https://sts.us-east-1.amazonaws.com/");
+        r.headers.push((h.into(), "x".into()));
+        assert!(check_request(&r, &patterns, &public).is_err(), "{h}");
+    }
 }
 
 #[test]
-fn addresses_and_suffixes() {
+fn patterns_and_shown_urls() {
+    let p = patterns();
+    assert!(matches_pattern("bedrock-runtime.us-east-1.amazonaws.com", &p));
+    assert!(matches_pattern("device.sso.eu-west-1.amazonaws.com", &p));
+    for miss in [
+        "amazonaws.com.evil.example",
+        "evilamazonaws.com",
+        ".amazonaws.com",
+        "my-bucket.s3.amazonaws.com",
+        "ec2-1-2-3-4.compute-1.amazonaws.com",
+        "bedrock.us.east.amazonaws.com",
+        "bedrock..amazonaws.com",
+        "Bedrock.us-east-1.amazonaws.com",
+        "bedrock.us-east-1.amazonaws.com.",
+        "bedrock.us_east.amazonaws.com",
+        "1.2.3.4",
+    ] {
+        assert!(!matches_pattern(miss, &p), "{miss}");
+    }
+    assert!(shown_url_ok(
+        "https://device.sso.eu-west-1.amazonaws.com/?user_code=AB",
+        &p
+    ));
+    for bad in [
+        "https://my-bucket.s3.amazonaws.com/device",
+        "https://abc.execute-api.eu-west-1.amazonaws.com/",
+        "http://device.sso.eu-west-1.amazonaws.com/",
+        "https://device.sso.eu-west-1.amazonaws.com:8443/",
+    ] {
+        assert!(!shown_url_ok(bad, &p), "{bad}");
+    }
+}
+
+#[test]
+fn addresses() {
     for ip in [
         "10.1.2.3",
         "127.0.0.1",
@@ -151,11 +221,4 @@ fn addresses_and_suffixes() {
     for ip in ["52.94.236.248", "2600:1f18::1"] {
         assert!(!non_public(ip.parse().unwrap()), "{ip}");
     }
-    let s = vec![".amazonaws.com".to_string()];
-    assert!(under_suffix("bedrock-runtime.us-east-1.amazonaws.com", &s));
-    assert!(
-        !under_suffix("amazonaws.com.evil.example", &s)
-            && !under_suffix("evilamazonaws.com", &s)
-            && !under_suffix(".amazonaws.com", &s)
-    );
 }

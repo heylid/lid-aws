@@ -34,7 +34,15 @@ use sigv4::Credentials;
 use state::{Session, State};
 
 pub const SLUG: &str = "aws";
-pub const SUFFIXES: &[&str] = &[".amazonaws.com"];
+/// The hosts the type's credentials may reach (contract amendment 3.1): `*` is one DNS label.
+pub const HOST_PATTERNS: &[&str] = &[
+    "bedrock-runtime.*.amazonaws.com",
+    "bedrock.*.amazonaws.com",
+    "sts.*.amazonaws.com",
+    "oidc.*.amazonaws.com",
+    "portal.sso.*.amazonaws.com",
+    "device.sso.*.amazonaws.com",
+];
 pub const HEADERS: &[&str] = &[
     "authorization",
     "x-amz-date",
@@ -58,10 +66,11 @@ pub fn metadata() -> TypeMetadata {
             CommandDef { name: "connect".into(), label: "Connect".into(), applies_to: AppliesTo::New },
             CommandDef { name: "sign_in_again".into(), label: "Sign in again".into(), applies_to: AppliesTo::Existing },
         ],
-        host_suffixes: SUFFIXES.iter().map(|s| s.to_string()).collect(),
+        host_patterns: HOST_PATTERNS.iter().map(|s| s.to_string()).collect(),
         headers: HEADERS.iter().map(|s| s.to_string()).collect(),
         body_hash: true,
         delivery: Delivery::Proxy,
+        on_response: false,
     }
 }
 
