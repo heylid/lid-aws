@@ -75,13 +75,23 @@ lid-credentials' from lid-credentials' CI, which can read this public repository
 
 ## Releases
 
-Push a tag `vX.Y.Z` matching the version in `credential-types/*/Cargo.toml`.
-The tagged commit must be on `main`. `.github/workflows/release.yml` builds twice from scratch
-and compares, and runs the tests on the result, in a read-only job (no token on disk); a second
-job, which runs no build, checks `SHA256SUMS` and publishes a release with `aws-X.Y.Z.wasm` and
-`SHA256SUMS`. Lid's credential service
-pins the release's URL and sha256 (`credential-types.toml` in lid-credentials); a new release
-reaches Lid only through a reviewed bump there.
+Two kinds of tag, both matching the version `X.Y.Z` in `credential-types/*/Cargo.toml`:
+
+| Tag | Tagged commit | Published as | Pinned by |
+|---|---|---|---|
+| `vX.Y.Z` | on `main` | a release | lid-credentials' `main` (only final releases) |
+| `vX.Y.Z-rc.N` | on an `epic-*` branch | a pre-release | an epic's preview, before the epic merges |
+
+`.github/workflows/release.yml` checks the tag against its branch and the version, builds twice
+from scratch and compares, and runs the tests on the result, in a read-only job (no token on
+disk); a second job, which runs no build, checks `SHA256SUMS` and publishes `aws-<version>.wasm`
+and `SHA256SUMS` (`<version>` is the tag without the `v`, `-rc.N` included).
+
+Lid's credential service pins a release's URL and sha256 (`credential-types.toml` in
+lid-credentials); a new release reaches Lid only through a reviewed bump there. **Take the
+sha256 for a pin from a local `scripts/repro.sh <version>` run on the tagged commit**, not from
+the release notes or the release's `SHA256SUMS`: the build is reproducible, so a local build is
+the independent check that the published file is what the source builds.
 
 A change to a field's name, a mode or what is stored is a change to every stored AWS credential
 in Lid: it must read what earlier versions stored.

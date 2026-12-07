@@ -56,6 +56,9 @@ On the shared laptop, run cargo through `lid-cargo` (`CARGO_CMD=lid-cargo script
   old form.
 - **wit/** changes come from lid-credentials only (its CI compares the copies). **Releases:**
   the build and tests run read-only; only the publish job holds a write token, and runs no
-  cargo. Tags `vX.Y.Z` on `main`, the crates'
-  version bumped in the same PR; never rewrite a published tag (Lid pins its sha256).
+  cargo. `vX.Y.Z` tags only on `main` (lid-credentials' `main` pins only these);
+  `vX.Y.Z-rc.N` tags only on an `epic-*` branch, published as pre-releases for an epic's
+  preview. The crates' version is bumped in the same PR. A pin's sha256 comes from a local
+  `scripts/repro.sh <version>` on the tagged commit, never from the release notes. Never rewrite
+  a published tag (Lid pins its sha256). Agents don't push tags unless asked.
 - CI runs on GitHub-hosted runners (public repository): never runs-on or self-hosted labels.
