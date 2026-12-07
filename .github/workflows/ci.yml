@@ -1,0 +1,93 @@
+# lid-aws' CI: fmt, clippy (host and wasm), the component's build, the tests (the component in
+# the harness), the reproducibility check (two builds, same sha256), and wit/ against
+# lid-credentials'.
+#
+# Runners: GitHub-hosted. This repository is public, so it must not use heylid's self-hosted or
+# runs-on runners (a fork's pull request would run on them).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: fmt, clippy, build, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # rust-toolchain.toml pins the toolchain, its components and the wasm target.
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown -p lid-aws-type --locked -- -D warnings
+
+      - name: Build the components
+        run: scripts/build.sh
+
+      - name: cargo test
+        run: LID_AWS_WASM="$PWD/dist/aws.wasm" cargo test --workspace --locked
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: components
+          path: dist/
+
+  reproducible:
+    name: two builds, same sha256
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # No cache: each build starts from nothing.
+      - run: scripts/repro.sh
+
+  # lid-credentials is private: this needs a read-only token for it (the secret
+  # LID_CREDENTIALS_READ_TOKEN: a fine-grained token with Contents read on heylid/lid-credentials
+  # only). Until the repository variable WIT_CHECK is `true`, a missing token skips the check
+  # with a warning; after, it fails. A fork's pull request gets no secrets and is skipped.
+  wit:
+    name: wit/ matches lid-credentials'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare
+        env:
+          GH_TOKEN: ${{ secrets.LID_CREDENTIALS_READ_TOKEN }}
+          WIT_CHECK: ${{ vars.WIT_CHECK }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            if [ "$FORK" = true ]; then
+              echo "::notice::a fork's pull request: wit/ is not compared"
+              exit 0
+            fi
+            if [ "$WIT_CHECK" = true ]; then
+              echo "::error::the secret LID_CREDENTIALS_READ_TOKEN is missing"
+              exit 1
+            fi
+            echo "::warning::wit/ not compared with lid-credentials': the secret LID_CREDENTIALS_READ_TOKEN is not set"
+            exit 0
+          fi
+          scripts/check-wit.sh "$BRANCH"

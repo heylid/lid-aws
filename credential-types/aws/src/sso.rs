@@ -1,0 +1,333 @@
+//! IAM Identity Center: the OIDC device flow (`oidc.<region>.amazonaws.com`) and role
+//! credentials (`portal.sso.<region>.amazonaws.com`). JSON answers.
+
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::net::{Fail, Host, HttpReq, HttpResp, send, transient};
+use crate::redact::{Redactor, UPSTREAM_MAX};
+use crate::state::Session;
+use crate::sts::session_ok;
+use crate::util::uri_encode;
+
+const MAX_TOKEN: usize = 8192;
+/// The poll interval's floor (contract §1.9).
+pub const MIN_INTERVAL: u32 = 5;
+
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub id: String,
+    pub secret: String,
+    pub expires_at: u64,
+}
+
+pub struct Device {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval_s: u32,
+    pub expires_in_s: u32,
+}
+
+pub struct Tokens {
+    pub access_token: String,
+    pub expires_at: u64,
+    pub refresh_token: Option<String>,
+}
+
+pub enum Poll {
+    Pending,
+    SlowDown,
+    Done(Tokens),
+}
+
+fn token_ok(t: &str) -> bool {
+    !t.is_empty() && t.len() <= MAX_TOKEN && t.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn post_json<H: Host>(
+    h: &mut H,
+    red: &Redactor,
+    what: &str,
+    region: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<HttpResp, Fail> {
+    let req = HttpReq {
+        method: "POST".into(),
+        url: format!("https://oidc.{region}.amazonaws.com{path}"),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.to_string().into_bytes(),
+    };
+    send(h, red, what, req)
+}
+
+/// The OAuth error of an OIDC answer: the body's `error`, or the `x-amzn-errortype` header.
+fn oauth_error(r: &HttpResp) -> (String, String) {
+    #[derive(Deserialize)]
+    struct E {
+        error: Option<String>,
+        error_description: Option<String>,
+        message: Option<String>,
+    }
+    let e: Option<E> = serde_json::from_slice(&r.body).ok();
+    let from_header = r.header("x-amzn-errortype").map(|t| {
+        match t.split(':').next().unwrap_or("") {
+            "AuthorizationPendingException" => "authorization_pending",
+            "SlowDownException" => "slow_down",
+            "ExpiredTokenException" => "expired_token",
+            "AccessDeniedException" => "access_denied",
+            "InvalidGrantException" => "invalid_grant",
+            "InvalidClientException" => "invalid_client",
+            "UnauthorizedClientException" => "unauthorized_client",
+            _ => "",
+        }
+        .to_string()
+    });
+    let code = e
+        .as_ref()
+        .and_then(|e| e.error.clone())
+        .or(from_header)
+        .unwrap_or_default();
+    let desc = e.and_then(|e| e.error_description.or(e.message)).unwrap_or_default();
+    (code, desc)
+}
+
+fn failure(red: &Redactor, what: &str, r: &HttpResp) -> Fail {
+    let (code, desc) = oauth_error(r);
+    let code = red.clean(&code, 64);
+    let desc = red.clean(&desc, UPSTREAM_MAX);
+    let mut text = format!("{what}: AWS refused the request ({}", r.status);
+    if !code.is_empty() {
+        text.push(' ');
+        text.push_str(&code);
+    }
+    text.push(')');
+    if !desc.is_empty() {
+        text.push_str(": ");
+        text.push_str(&desc);
+    }
+    let auth = matches!(
+        code.as_str(),
+        "invalid_grant" | "expired_token" | "invalid_client" | "unauthorized_client" | "access_denied"
+    ) || matches!(r.status, 401 | 403);
+    if auth && !transient(r.status) {
+        Fail::Auth(text)
+    } else {
+        Fail::Other(text)
+    }
+}
+
+fn unreadable(what: &str) -> Fail {
+    Fail::Other(format!("{what}: AWS's answer is unreadable"))
+}
+
+fn parse<T: for<'a> Deserialize<'a>>(what: &str, r: &HttpResp) -> Result<T, Fail> {
+    serde_json::from_slice(&r.body).map_err(|_| unreadable(what))
+}
+
+pub fn register_client<H: Host>(h: &mut H, red: &Redactor, region: &str) -> Result<Client, Fail> {
+    const WHAT: &str = "Registering with IAM Identity Center";
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct R {
+        client_id: String,
+        client_secret: String,
+        client_secret_expires_at: u64,
+    }
+    let body = json!({"clientName": "lid", "clientType": "public", "scopes": ["sso:account:access"]});
+    let r = post_json(h, red, WHAT, region, "/client/register", body)?;
+    if r.status != 200 {
+        return Err(failure(red, WHAT, &r));
+    }
+    let c: R = parse(WHAT, &r)?;
+    if !token_ok(&c.client_id) || !token_ok(&c.client_secret) || c.client_secret_expires_at <= h.now() {
+        return Err(unreadable(WHAT));
+    }
+    Ok(Client {
+        id: c.client_id,
+        secret: c.client_secret,
+        expires_at: c.client_secret_expires_at,
+    })
+}
+
+/// A verification URL the user may be sent to (it is shown, never fetched): https, no port or
+/// user info, a host under `.amazonaws.com` or `.awsapps.com`, printable ASCII. A fragment is
+/// allowed (IAM Identity Center's own pages use one).
+pub fn verification_url_ok(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("https://") else {
+        return false;
+    };
+    let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host_ok = host.ends_with(".amazonaws.com") || host.ends_with(".awsapps.com");
+    u.len() <= 2048
+        && host_ok
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && u.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^')
+        })
+}
+
+pub fn start_device<H: Host>(
+    h: &mut H,
+    red: &Redactor,
+    region: &str,
+    client: &Client,
+    start_url: &str,
+) -> Result<Device, Fail> {
+    const WHAT: &str = "Starting the IAM Identity Center sign-in";
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct R {
+        device_code: String,
+        user_code: String,
+        verification_uri: String,
+        verification_uri_complete: Option<String>,
+        expires_in: u32,
+        interval: Option<u32>,
+    }
+    let body = json!({"clientId": client.id, "clientSecret": client.secret, "startUrl": start_url});
+    let r = post_json(h, red, WHAT, region, "/device_authorization", body)?;
+    if r.status != 200 {
+        return Err(failure(red, WHAT, &r));
+    }
+    let d: R = parse(WHAT, &r)?;
+    let url = match d.verification_uri_complete {
+        Some(u) if verification_url_ok(&u) => u,
+        _ => d.verification_uri,
+    };
+    let user_code_ok = !d.user_code.is_empty()
+        && d.user_code.len() <= 64
+        && d.user_code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !token_ok(&d.device_code) || !user_code_ok || !verification_url_ok(&url) || d.expires_in == 0 {
+        return Err(unreadable(WHAT));
+    }
+    Ok(Device {
+        device_code: d.device_code,
+        user_code: d.user_code,
+        verification_url: url,
+        interval_s: d.interval.unwrap_or(MIN_INTERVAL).clamp(MIN_INTERVAL, 60),
+        expires_in_s: d.expires_in.min(1800),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenR {
+    access_token: String,
+    expires_in: u64,
+    refresh_token: Option<String>,
+}
+
+fn tokens(now: u64, what: &str, r: &HttpResp, old_refresh: Option<&str>) -> Result<Tokens, Fail> {
+    let t: TokenR = parse(what, r)?;
+    let refresh = t.refresh_token.or(old_refresh.map(str::to_string));
+    if !token_ok(&t.access_token) || t.expires_in == 0 || refresh.as_deref().is_some_and(|r| !token_ok(r)) {
+        return Err(unreadable(what));
+    }
+    Ok(Tokens {
+        access_token: t.access_token,
+        expires_at: now + t.expires_in.min(86_400 * 30),
+        refresh_token: refresh,
+    })
+}
+
+pub fn poll_device<H: Host>(
+    h: &mut H,
+    red: &Redactor,
+    region: &str,
+    client: &Client,
+    device_code: &str,
+) -> Result<Poll, Fail> {
+    const WHAT: &str = "Signing in to IAM Identity Center";
+    let body = json!({
+        "clientId": client.id,
+        "clientSecret": client.secret,
+        "grantType": "urn:ietf:params:oauth:grant-type:device_code",
+        "deviceCode": device_code,
+    });
+    let r = post_json(h, red, WHAT, region, "/token", body)?;
+    if r.status == 200 {
+        return Ok(Poll::Done(tokens(h.now(), WHAT, &r, None)?));
+    }
+    match oauth_error(&r).0.as_str() {
+        "authorization_pending" if r.status == 400 => Ok(Poll::Pending),
+        "slow_down" if r.status == 400 => Ok(Poll::SlowDown),
+        _ => Err(failure(red, WHAT, &r)),
+    }
+}
+
+pub fn refresh_token<H: Host>(
+    h: &mut H,
+    red: &Redactor,
+    region: &str,
+    client: &Client,
+    refresh: &str,
+) -> Result<Tokens, Fail> {
+    const WHAT: &str = "Renewing the IAM Identity Center sign-in";
+    let body = json!({
+        "clientId": client.id,
+        "clientSecret": client.secret,
+        "grantType": "refresh_token",
+        "refreshToken": refresh,
+    });
+    let r = post_json(h, red, WHAT, region, "/token", body)?;
+    if r.status != 200 {
+        return Err(failure(red, WHAT, &r));
+    }
+    tokens(h.now(), WHAT, &r, Some(refresh))
+}
+
+pub fn role_credentials<H: Host>(
+    h: &mut H,
+    red: &Redactor,
+    region: &str,
+    access_token: &str,
+    account: &str,
+    role: &str,
+) -> Result<Session, Fail> {
+    const WHAT: &str = "Getting the role's credentials";
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Rc {
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: String,
+        /// Milliseconds since the epoch.
+        expiration: u64,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct R {
+        role_credentials: Rc,
+    }
+    let req = HttpReq {
+        method: "GET".into(),
+        url: format!(
+            "https://portal.sso.{region}.amazonaws.com/federation/credentials?account_id={}&role_name={}",
+            uri_encode(account.as_bytes(), false),
+            uri_encode(role.as_bytes(), false)
+        ),
+        headers: vec![("x-amz-sso_bearer_token".into(), access_token.into())],
+        body: Vec::new(),
+    };
+    let r = send(h, red, WHAT, req)?;
+    if r.status != 200 {
+        return Err(failure(red, WHAT, &r));
+    }
+    let c: R = parse(WHAT, &r)?;
+    let s = Session {
+        access_key_id: c.role_credentials.access_key_id,
+        secret_access_key: c.role_credentials.secret_access_key,
+        session_token: c.role_credentials.session_token,
+        expires_at: c.role_credentials.expiration / 1000,
+    };
+    if !session_ok(h.now(), &s) {
+        return Err(unreadable(WHAT));
+    }
+    Ok(s)
+}

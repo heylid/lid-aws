@@ -1,0 +1,1356 @@
+//! The `aws` type, run as a component through the harness (typehost's linker and limits) against
+//! fake STS and IAM Identity Center answers, and checked against `aws-sigv4`.
+//!
+//! Needs the built component: `scripts/build.sh` (or `$LID_AWS_WASM`).
+
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, UNIX_EPOCH},
+};
+
+use aws::state::{Session, State};
+use aws::util::{amz_datetime, base64, sha256_hex};
+use lid_aws_harness::{
+    AppliesTo, Harness, HttpReq, HttpResp, Net, OnResponseResult, Refreshed, Request, ResponseMeta, Step, Stored,
+    Trace, aws_component, user_message,
+};
+
+const NOW: u64 = 1_765_000_000;
+const AK: &str = "AKIAIOSFODNN7EXAMPLE";
+const SK: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+const TMP_AK: &str = "ASIAIOSFODNN7TEMPKEY";
+const TMP_SK: &str = "tmpSecretKeyXUtnFEMI/K7MDENG+bPxRfiCYTMP";
+const TMP_TOKEN: &str = "FwoGZXIvYXdzEBYaDHhBTEXAMPLESESSIONTOKEN/abc+def==";
+const ROLE: &str = "arn:aws:iam::123456789012:role/lid-bedrock";
+const ACCOUNT: &str = "123456789012";
+const START_URL: &str = "https://d-1234567890.awsapps.com/start";
+const CLIENT_SECRET: &str = "eyJraWQiOiJrZXktMTU2NDAyODA5OSIsImFsZyI6IkhTMzg0In0.CLIENTSECRET";
+const DEVICE_CODE: &str = "devicecode-8acda6a2-9e1d-4bbf-SECRETDEVICE";
+const ACCESS_TOKEN: &str = "aoaAAAAAGlQACCESSTOKENSECRET";
+const REFRESH_TOKEN: &str = "aorAAAAAGlQREFRESHTOKENSECRET";
+
+/// Every secret a test uses: none may appear in a step's error, a refresh's message or a log.
+const SECRETS: &[&str] = &[
+    SK,
+    TMP_SK,
+    TMP_TOKEN,
+    CLIENT_SECRET,
+    DEVICE_CODE,
+    ACCESS_TOKEN,
+    REFRESH_TOKEN,
+];
+
+fn harness() -> &'static Harness {
+    static H: OnceLock<Harness> = OnceLock::new();
+    H.get_or_init(|| {
+        let path = aws_component();
+        Harness::load(&path).unwrap_or_else(|e| panic!("{}: {e:#} (build it with scripts/build.sh)", path.display()))
+    })
+}
+
+fn v(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+fn rfc3339(secs: u64) -> String {
+    let d = amz_datetime(secs);
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &d[0..4],
+        &d[4..6],
+        &d[6..8],
+        &d[9..11],
+        &d[11..13],
+        &d[13..15]
+    )
+}
+
+fn ok(body: &str) -> Result<HttpResp, String> {
+    Ok(HttpResp {
+        status: 200,
+        headers: vec![],
+        body: body.as_bytes().to_vec(),
+    })
+}
+
+fn status(code: u16, body: &str) -> Result<HttpResp, String> {
+    Ok(HttpResp {
+        status: code,
+        headers: vec![("content-type".into(), "text/xml".into())],
+        body: body.as_bytes().to_vec(),
+    })
+}
+
+fn assume_role_xml(expires: u64) -> String {
+    format!(
+        "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials>\
+         <AccessKeyId>{TMP_AK}</AccessKeyId><SecretAccessKey>{TMP_SK}</SecretAccessKey><SessionToken>{TMP_TOKEN}</SessionToken>\
+         <Expiration>{}</Expiration></Credentials><AssumedRoleUser><Arn>{ROLE}/lid</Arn></AssumedRoleUser></AssumeRoleResult></AssumeRoleResponse>",
+        rfc3339(expires)
+    )
+}
+
+fn caller_xml() -> String {
+    format!(
+        "<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:iam::{ACCOUNT}:user/x</Arn><UserId>AIDA</UserId><Account>{ACCOUNT}</Account></GetCallerIdentityResult></GetCallerIdentityResponse>"
+    )
+}
+
+fn sts_error(code: &str, message: &str) -> String {
+    format!(
+        "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error><RequestId>1</RequestId></ErrorResponse>"
+    )
+}
+
+/// A fake network answering by URL; it records every request (the harness records them too).
+type Route = Box<dyn FnMut(&HttpReq) -> Option<Result<HttpResp, String>> + Send>;
+
+fn net(mut routes: Vec<Route>) -> Net {
+    Net::new(move |req| {
+        for r in routes.iter_mut() {
+            if let Some(resp) = r(req) {
+                return resp;
+            }
+        }
+        panic!("unexpected request {} {}", req.method, req.url)
+    })
+}
+
+fn route(
+    prefix: &'static str,
+    body_has: &'static str,
+    resp: impl Fn() -> Result<HttpResp, String> + Send + 'static,
+) -> Route {
+    Box::new(move |req: &HttpReq| {
+        (req.url.starts_with(prefix) && String::from_utf8_lossy(&req.body).contains(body_has)).then(&resp)
+    })
+}
+
+fn no_net() -> Net {
+    net(vec![])
+}
+
+fn assert_clean(text: &str) {
+    for s in SECRETS {
+        assert!(!text.contains(s), "a secret leaked: {text}");
+        assert!(
+            !text.contains(&base64(s.as_bytes())),
+            "a secret leaked (base64): {text}"
+        );
+    }
+}
+
+fn assert_trace_clean(t: &Trace) {
+    for l in &t.logs {
+        assert_clean(l);
+    }
+}
+
+fn keys_stored() -> Stored {
+    Stored {
+        secrets: v(&[("secret_access_key", SK)]),
+        fields: v(&[("mode", "keys"), ("access_key_id", AK), ("account_id", ACCOUNT)]),
+        state: vec![],
+        expires_at: None,
+    }
+}
+
+fn role_stored(expires: u64) -> Stored {
+    let state = State {
+        v: 1,
+        session: Some(Session {
+            access_key_id: TMP_AK.into(),
+            secret_access_key: TMP_SK.into(),
+            session_token: TMP_TOKEN.into(),
+            expires_at: expires,
+        }),
+        sso: None,
+    };
+    Stored {
+        secrets: v(&[("secret_access_key", SK)]),
+        fields: v(&[
+            ("mode", "role"),
+            ("access_key_id", AK),
+            ("role_arn", ROLE),
+            ("session_name", "lid"),
+            ("account_id", ACCOUNT),
+        ]),
+        state: state.encode().unwrap(),
+        expires_at: Some(expires),
+    }
+}
+
+// ---- metadata ----
+
+#[test]
+fn metadata_is_the_contracts() {
+    let (m, _) = harness().metadata().unwrap();
+    assert_eq!(m.slug, "aws");
+    assert_eq!(m.host_suffixes, vec![".amazonaws.com"]);
+    assert_eq!(
+        m.headers,
+        vec![
+            "authorization",
+            "x-amz-date",
+            "x-amz-security-token",
+            "x-amz-content-sha256"
+        ]
+    );
+    assert!(m.body_hash);
+    let cmds: Vec<(&str, AppliesTo)> = m.commands.iter().map(|c| (c.name.as_str(), c.applies_to)).collect();
+    assert_eq!(
+        cmds,
+        vec![("connect", AppliesTo::New), ("sign_in_again", AppliesTo::Existing)]
+    );
+    let names: Vec<&str> = m.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "mode",
+            "access_key_id",
+            "secret_access_key",
+            "role_arn",
+            "external_id",
+            "session_name",
+            "start_url",
+            "sso_region",
+            "account_id",
+            "role_name"
+        ]
+    );
+    for f in &m.fields {
+        assert!(f.name.len() <= 32 && f.name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        let p = f.pattern.as_deref().expect("every field has a pattern");
+        regex::Regex::new(p).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+    }
+    let secret: Vec<&str> = m
+        .fields
+        .iter()
+        .filter(|f| f.kind == lid_aws_harness::FieldKind::Secret)
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(secret, ["secret_access_key"]);
+}
+
+/// The host checks a field with its pattern and length; the type checks it again by hand. The two
+/// must agree.
+#[test]
+fn hand_written_checks_agree_with_the_patterns() {
+    let (m, _) = harness().metadata().unwrap();
+    let samples: Vec<String> = {
+        let mut s: Vec<String> = [
+            "",
+            "keys",
+            "role",
+            "sso",
+            "KEYS",
+            "keys ",
+            AK,
+            "ASIAIOSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPL",
+            "AKIAiosfodnn7EXAMPLE",
+            "ABIAIOSFODNN7EXAMPLE",
+            SK,
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKE",
+            "wJalrXUtnFEMI/K7MDENG-bPxRfiCYEXAMPLEKEY",
+            ROLE,
+            "arn:aws-us-gov:iam::123456789012:role/a/b",
+            "arn:aws-cn:iam::123456789012:role/x",
+            "arn:aws:iam::12345678901:role/x",
+            "arn:aws:iam::123456789012:role/",
+            "arn:aws:iam::123456789012:user/x",
+            "arn:aws-:iam::123456789012:role/x",
+            "arn:aws--x:iam::123456789012:role/x",
+            "arn:aws:iam::123456789012:role/é",
+            "ab",
+            "a",
+            "x:y/z@w",
+            "a b",
+            "lid",
+            "my-session.1",
+            START_URL,
+            "https://d-1234567890.awsapps.com/start/",
+            "https://D-1.awsapps.com/start",
+            "https://-a.awsapps.com/start",
+            "https://a.awsapps.com/start#/",
+            "http://a.awsapps.com/start",
+            "https://a.b.awsapps.com/start",
+            "https://evil.example/start",
+            "us-east-1",
+            "us-gov-west-1",
+            "ap-southeast-12",
+            "us-east-123",
+            "us-east",
+            "u-east-1",
+            "US-east-1",
+            "us--1",
+            "us-east-1 ",
+            ACCOUNT,
+            "12345678901",
+            "1234567890123",
+            "12345678901a",
+            "PowerUser",
+            "Power User",
+            "a@b.c",
+            "\u{0}",
+            "é",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        s.push("a".repeat(64));
+        s.push("a".repeat(65));
+        s.push("x".repeat(1224));
+        s.push("x".repeat(1225));
+        s.push(format!("arn:aws:iam::123456789012:role/{}", "a".repeat(512)));
+        s.push(format!("arn:aws:iam::123456789012:role/{}", "a".repeat(513)));
+        s.push(format!("https://{}.awsapps.com/start", "a".repeat(63)));
+        s.push(format!("https://{}.awsapps.com/start", "a".repeat(64)));
+        s
+    };
+    for f in &m.fields {
+        let re = regex::Regex::new(f.pattern.as_deref().unwrap()).unwrap();
+        for sample in &samples {
+            let host = re.is_match(sample)
+                && sample.len() <= f.max_length as usize
+                && (f.options.is_empty() || f.options.contains(sample));
+            let typ = aws::fields::check(&f.name, sample).is_ok();
+            assert_eq!(host, typ, "field {} on {sample:?}", f.name);
+        }
+    }
+}
+
+// ---- apply ----
+
+fn reference_sign(
+    method: &str,
+    url: &str,
+    hash: &str,
+    ak: &str,
+    sk: &str,
+    token: Option<&str>,
+    region: &str,
+) -> Vec<(String, String)> {
+    let mut h = reference(method, url, hash, (ak, sk, token), region, "bedrock");
+    h.sort();
+    h
+}
+
+const BEDROCK_REQUESTS: &[(&str, &str, &str)] = &[
+    (
+        "POST",
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4-20250514-v1%3A0/invoke-with-response-stream",
+        r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":10,"messages":[]}"#,
+    ),
+    (
+        "POST",
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/invoke",
+        "{}",
+    ),
+    (
+        "POST",
+        "https://bedrock-runtime.eu-west-1.amazonaws.com/model/eu.amazon.nova-pro-v1%3A0/converse-stream",
+        r#"{"messages":[{"role":"user","content":[{"text":"hi"}]}]}"#,
+    ),
+    (
+        "POST",
+        "https://bedrock-runtime.ap-southeast-2.amazonaws.com/model/meta.llama3-70b-instruct-v1%3A0/converse",
+        "{}",
+    ),
+    (
+        "GET",
+        "https://bedrock.us-west-2.amazonaws.com/foundation-models?byOutputModality=TEXT&byInferenceType=ON_DEMAND",
+        "",
+    ),
+    (
+        "GET",
+        "https://bedrock.us-west-2.amazonaws.com/inference-profiles?type=SYSTEM_DEFINED",
+        "",
+    ),
+    (
+        "GET",
+        "https://bedrock.us-west-2.amazonaws.com/inference-profiles?maxResults=1000&nextToken=abc%2Bdef%3D%3D&type=SYSTEM_DEFINED",
+        "",
+    ),
+];
+
+fn sorted(mut h: Vec<(String, String)>) -> Vec<(String, String)> {
+    h.sort();
+    h
+}
+
+#[test]
+fn apply_with_keys_matches_aws_sigv4() {
+    for (method, url, body) in BEDROCK_REQUESTS {
+        let hash = sha256_hex(body.as_bytes());
+        let req = Request {
+            method: method.to_string(),
+            url: url.to_string(),
+            body_sha256: Some(hash.clone()),
+        };
+        let (r, trace) = harness().apply(NOW, &req, &keys_stored()).unwrap();
+        let headers = sorted(r.unwrap_or_else(|e| panic!("{url}: {e}")));
+        let region = url.split('.').nth(1).unwrap();
+        assert_eq!(
+            headers,
+            reference_sign(method, url, &hash, AK, SK, None, region),
+            "{url}"
+        );
+        assert!(trace.requests.is_empty());
+    }
+}
+
+#[test]
+fn apply_with_a_session_matches_aws_sigv4() {
+    for (method, url, body) in BEDROCK_REQUESTS {
+        let hash = sha256_hex(body.as_bytes());
+        let req = Request {
+            method: method.to_string(),
+            url: url.to_string(),
+            body_sha256: Some(hash.clone()),
+        };
+        let (r, _) = harness().apply(NOW, &req, &role_stored(NOW + 3000)).unwrap();
+        let headers = sorted(r.unwrap());
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-amz-security-token" && v == TMP_TOKEN)
+        );
+        let region = url.split('.').nth(1).unwrap();
+        assert_eq!(
+            headers,
+            reference_sign(method, url, &hash, TMP_AK, TMP_SK, Some(TMP_TOKEN), region),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn apply_refuses_what_it_should_not_sign() {
+    let empty = sha256_hex(b"");
+    let cases: &[(&str, Option<&str>, Stored, &str)] = &[
+        (
+            "https://s3.us-east-1.amazonaws.com/bucket",
+            Some(&empty),
+            keys_stored(),
+            "Bedrock only",
+        ),
+        (
+            "https://sts.amazonaws.com/",
+            Some(&empty),
+            keys_stored(),
+            "Bedrock only",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com.evil.example/model/x/invoke",
+            Some(&empty),
+            keys_stored(),
+            "Bedrock only",
+        ),
+        (
+            "https://bedrock-runtime.evil.amazonaws.com/model/x/invoke",
+            Some(&empty),
+            keys_stored(),
+            "Bedrock only",
+        ),
+        (
+            "https://bedrock-runtime.amazonaws.com/model/x/invoke",
+            Some(&empty),
+            keys_stored(),
+            "Bedrock only",
+        ),
+        (
+            "http://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
+            Some(&empty),
+            keys_stored(),
+            "https",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com:8443/model/x/invoke",
+            Some(&empty),
+            keys_stored(),
+            "443",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/../invoke",
+            Some(&empty),
+            keys_stored(),
+            "normalized",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
+            None,
+            keys_stored(),
+            "hash",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
+            Some("ABC"),
+            keys_stored(),
+            "hash",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
+            Some(&empty),
+            role_stored(NOW - 1),
+            "expired",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
+            Some(&empty),
+            Stored {
+                state: vec![],
+                ..role_stored(NOW + 100)
+            },
+            "no AWS session",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
+            Some(&empty),
+            Stored {
+                state: b"{not json".to_vec(),
+                ..role_stored(NOW + 100)
+            },
+            "unreadable",
+        ),
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
+            Some(&empty),
+            Stored {
+                secrets: vec![],
+                ..keys_stored()
+            },
+            "invalid",
+        ),
+    ];
+    for (url, hash, stored, want) in cases {
+        let req = Request {
+            method: "POST".into(),
+            url: url.to_string(),
+            body_sha256: hash.map(str::to_string),
+        };
+        let (r, _) = harness().apply(NOW, &req, stored).unwrap();
+        let e = r.expect_err(url);
+        assert!(e.contains(want), "{url}: {e}");
+        assert_clean(&e);
+    }
+    let req = Request {
+        method: "post".into(),
+        url: BEDROCK_REQUESTS[0].1.into(),
+        body_sha256: Some(empty),
+    };
+    assert!(harness().apply(NOW, &req, &keys_stored()).unwrap().0.is_err());
+}
+
+#[test]
+fn on_response_allows() {
+    let meta = ResponseMeta {
+        host: "bedrock-runtime.us-east-1.amazonaws.com".into(),
+        method: "POST".into(),
+        status: 403,
+        headers: vec![],
+    };
+    assert!(matches!(
+        harness().on_response(&meta).unwrap().0,
+        OnResponseResult::Allow
+    ));
+}
+
+// ---- connect: keys and role ----
+
+#[test]
+fn connect_without_values_returns_the_form() {
+    let (step, t) = harness().command(no_net(), NOW, "connect", &[], None, None).unwrap();
+    let Step::Form((fields, _)) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(fields.len(), 10);
+    assert!(t.requests.is_empty());
+}
+
+#[test]
+fn connect_keys_checks_them_with_get_caller_identity() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let n = net(vec![Box::new(move |req: &HttpReq| {
+        s2.lock()
+            .unwrap()
+            .push((req.method.clone(), req.url.clone(), req.headers.clone()));
+        Some(ok(&caller_xml()))
+    })]);
+    let input = v(&[("mode", "keys"), ("access_key_id", AK), ("secret_access_key", SK)]);
+    let (step, t) = harness().command(n, NOW, "connect", &input, None, None).unwrap();
+    let Step::Store(s) = step else { panic!("{step:?}") };
+    assert_eq!(s.secrets, v(&[("secret_access_key", SK)]));
+    assert_eq!(
+        s.fields,
+        v(&[("mode", "keys"), ("access_key_id", AK), ("account_id", ACCOUNT)])
+    );
+    assert_eq!(s.expires_at, None);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (method, url, headers) = &seen[0];
+    assert_eq!(
+        (method.as_str(), url.as_str()),
+        (
+            "GET",
+            "https://sts.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
+        )
+    );
+    // Signed as aws-sigv4 signs it, for STS in us-east-1.
+    let get = |k: &str| headers.iter().find(|(h, _)| h == k).map(|(_, v)| v.clone()).unwrap();
+    let want = reference("GET", url, &sha256_hex(b""), (AK, SK, None), "us-east-1", "sts");
+    assert_eq!(
+        get("authorization"),
+        want.iter().find(|(k, _)| k == "authorization").unwrap().1
+    );
+    assert_trace_clean(&t);
+}
+
+/// What `aws-sigv4` (the AWS SDK's signer) sets on the request.
+fn reference(
+    method: &str,
+    url: &str,
+    hash: &str,
+    (ak, sk, token): (&str, &str, Option<&str>),
+    region: &str,
+    service: &str,
+) -> Vec<(String, String)> {
+    use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
+    use aws_sigv4::sign::v4;
+    let identity = aws_credential_types::Credentials::new(ak, sk, token.map(str::to_string), None, "test").into();
+    let params = v4::SigningParams::builder()
+        .identity(&identity)
+        .region(region)
+        .name(service)
+        .time(UNIX_EPOCH + Duration::from_secs(NOW))
+        .settings(SigningSettings::default())
+        .build()
+        .unwrap()
+        .into();
+    let req = SignableRequest::new(
+        method,
+        url,
+        std::iter::empty(),
+        SignableBody::Precomputed(hash.to_string()),
+    )
+    .unwrap();
+    let (instructions, _) = sign(req, &params).unwrap().into_parts();
+    instructions
+        .headers()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn connect_keys_refused_by_aws_is_an_error_without_secrets() {
+    // AWS's message echoes the secret (and its base64 form): the type redacts both.
+    let msg = format!(
+        "The security token included in the request is invalid: {SK} {}",
+        base64(SK.as_bytes())
+    );
+    let n = net(vec![route("https://sts.amazonaws.com/", "", move || {
+        status(403, &sts_error("InvalidClientTokenId", &msg))
+    })]);
+    let input = v(&[("mode", "keys"), ("access_key_id", AK), ("secret_access_key", SK)]);
+    let (step, t) = harness().command(n, NOW, "connect", &input, None, None).unwrap();
+    let Step::Error(e) = step else { panic!("{step:?}") };
+    assert!(
+        e.contains("403 InvalidClientTokenId") && e.contains("[redacted]"),
+        "{e}"
+    );
+    assert_clean(&e);
+    assert_clean(&user_message(&e, &[SK]));
+    assert_trace_clean(&t);
+}
+
+#[test]
+fn connect_role_assumes_it_then_checks_it() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let b2 = bodies.clone();
+    let n = net(vec![
+        Box::new(move |req: &HttpReq| {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            if body.contains("Action=AssumeRole") {
+                b2.lock().unwrap().push((req.url.clone(), body, req.headers.clone()));
+                return Some(ok(&assume_role_xml(NOW + 3600)));
+            }
+            None
+        }),
+        route("https://sts.amazonaws.com/?Action=GetCallerIdentity", "", || {
+            ok(&caller_xml())
+        }),
+    ]);
+    let input = v(&[
+        ("mode", "role"),
+        ("access_key_id", AK),
+        ("secret_access_key", SK),
+        ("role_arn", ROLE),
+        ("external_id", "ext-123"),
+    ]);
+    let (step, t) = harness().command(n, NOW, "connect", &input, None, None).unwrap();
+    let Step::Store(s) = step else { panic!("{step:?}") };
+    assert_eq!(s.expires_at, Some(NOW + 3600));
+    assert_eq!(
+        s.fields,
+        v(&[
+            ("mode", "role"),
+            ("access_key_id", AK),
+            ("role_arn", ROLE),
+            ("external_id", "ext-123"),
+            ("session_name", "lid"),
+            ("account_id", ACCOUNT)
+        ])
+    );
+    let st = State::decode(&s.state).unwrap();
+    assert_eq!(st.session.unwrap().session_token, TMP_TOKEN);
+    let bodies = bodies.lock().unwrap();
+    let (url, body, headers) = &bodies[0];
+    assert_eq!(url, "https://sts.amazonaws.com/");
+    assert_eq!(
+        body,
+        "Action=AssumeRole&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Flid-bedrock&RoleSessionName=lid&DurationSeconds=3600&ExternalId=ext-123"
+    );
+    let auth = headers.iter().find(|(k, _)| k == "authorization").unwrap().1.clone();
+    let want = reference(
+        "POST",
+        url,
+        &sha256_hex(body.as_bytes()),
+        (AK, SK, None),
+        "us-east-1",
+        "sts",
+    );
+    assert_eq!(auth, want.iter().find(|(k, _)| k == "authorization").unwrap().1);
+    // The GetCallerIdentity call is made with the role's session.
+    assert!(
+        t.requests[1]
+            .0
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-amz-security-token" && v == TMP_TOKEN)
+    );
+    assert_trace_clean(&t);
+}
+
+#[test]
+fn connect_refuses_bad_values_before_any_request() {
+    let long = "A".repeat(10_000);
+    let cases: Vec<Vec<(String, String)>> = vec![
+        v(&[("mode", "keys"), ("access_key_id", AK), ("secret_access_key", &long)]),
+        v(&[("mode", "keys"), ("access_key_id", SK), ("secret_access_key", SK)]),
+        v(&[("mode", "keys"), ("access_key_id", AK)]),
+        v(&[
+            ("mode", "keys"),
+            ("access_key_id", AK),
+            ("secret_access_key", SK),
+            ("token", SK),
+        ]),
+        v(&[
+            ("mode", "role"),
+            ("access_key_id", AK),
+            ("secret_access_key", SK),
+            ("role_arn", "arn:aws:iam::123456789012:user/x"),
+        ]),
+        v(&[
+            ("mode", "role"),
+            ("access_key_id", AK),
+            ("secret_access_key", SK),
+            ("role_arn", ROLE),
+            ("external_id", "a\nb"),
+        ]),
+        v(&[
+            ("mode", "sso"),
+            ("start_url", "https://169.254.169.254/start"),
+            ("sso_region", "us-east-1"),
+            ("account_id", ACCOUNT),
+            ("role_name", "x"),
+        ]),
+        v(&[
+            ("mode", "sso"),
+            ("start_url", START_URL),
+            ("sso_region", "localhost"),
+            ("account_id", ACCOUNT),
+            ("role_name", "x"),
+        ]),
+        v(&[
+            ("mode", "sso"),
+            ("start_url", START_URL),
+            ("sso_region", "us-east-1.evil"),
+            ("account_id", ACCOUNT),
+            ("role_name", "x"),
+        ]),
+        v(&[("mode", "nope")]),
+    ];
+    for input in cases {
+        let (step, t) = harness().command(no_net(), NOW, "connect", &input, None, None).unwrap();
+        let Step::Error(e) = step else { panic!("{step:?}") };
+        assert!(t.requests.is_empty());
+        assert_clean(&e);
+        assert!(!e.contains(&long));
+    }
+    // Over the host's cap on values: refused by the host before the call.
+    let huge = v(&[
+        ("mode", "keys"),
+        ("access_key_id", AK),
+        ("secret_access_key", &"A".repeat(300 * 1024)),
+    ]);
+    assert!(harness().command(no_net(), NOW, "connect", &huge, None, None).is_err());
+    let (step, _) = harness()
+        .command(no_net(), NOW, "drop_tables", &[], None, None)
+        .unwrap();
+    assert!(matches!(step, Step::Error(_)));
+}
+
+// ---- hostile answers ----
+
+fn role_input() -> Vec<(String, String)> {
+    v(&[
+        ("mode", "role"),
+        ("access_key_id", AK),
+        ("secret_access_key", SK),
+        ("role_arn", ROLE),
+    ])
+}
+
+#[test]
+fn hostile_sts_answers_fail_cleanly() {
+    let huge = "x".repeat(2 << 20);
+    let big = format!("<a>{}</a>", "x".repeat(100 << 10));
+    let long_token = assume_role_xml(NOW + 3600).replace(TMP_TOKEN, &"T".repeat(9000));
+    let past = assume_role_xml(NOW - 10);
+    let cases: Vec<(&str, Result<HttpResp, String>, &str)> = vec![
+        ("over the host's 1 MiB", ok(&huge), "the request failed"),
+        ("over the type's 64 KiB", ok(&big), "too large"),
+        (
+            "malformed",
+            ok("<AssumeRoleResponse><Credentials><AccessKeyId>"),
+            "unreadable",
+        ),
+        (
+            "not utf-8",
+            Ok(HttpResp {
+                status: 200,
+                headers: vec![],
+                body: vec![0xff, 0xfe, 0x00],
+            }),
+            "unreadable",
+        ),
+        ("a token too long", ok(&long_token), "unreadable"),
+        ("already expired", ok(&past), "unreadable"),
+        (
+            "markup in a value",
+            ok(&assume_role_xml(NOW + 3600).replace(TMP_SK, "<b>x</b>")),
+            "unreadable",
+        ),
+        (
+            "a redirect",
+            Ok(HttpResp {
+                status: 302,
+                headers: vec![("location".into(), "http://169.254.169.254/".into())],
+                body: vec![],
+            }),
+            "redirect",
+        ),
+        (
+            "a server error",
+            status(503, &sts_error("ServiceUnavailable", "try later")),
+            "503",
+        ),
+        ("the network", Err("timeout".into()), "timeout"),
+    ];
+    for (what, resp, want) in cases {
+        let resp = Mutex::new(Some(resp));
+        let n = Net::new(move |_req| {
+            resp.lock()
+                .unwrap()
+                .take()
+                .expect("one request only: redirects are not followed")
+        });
+        let (step, t) = harness().command(n, NOW, "connect", &role_input(), None, None).unwrap();
+        let Step::Error(e) = step else {
+            panic!("{what}: {step:?}")
+        };
+        assert!(e.contains(want), "{what}: {e}");
+        assert!(e.chars().count() < 400, "{what}: {e}");
+        assert_eq!(t.requests.len(), 1, "{what}");
+        assert_trace_clean(&t);
+    }
+}
+
+#[test]
+fn an_upstream_message_is_cut_to_200_characters_and_printable() {
+    let msg = format!("{}\u{1b}[31m{}", "m".repeat(150), "n".repeat(300));
+    let n = net(vec![route("https://sts.amazonaws.com/", "", move || {
+        status(403, &sts_error("AccessDenied", &msg))
+    })]);
+    let (step, _) = harness().command(n, NOW, "connect", &role_input(), None, None).unwrap();
+    let Step::Error(e) = step else { panic!() };
+    let tail = e.split(": ").last().unwrap();
+    assert!(tail.chars().count() <= 201, "{}", tail.chars().count());
+    assert!(!e.chars().any(char::is_control));
+}
+
+// ---- refresh: role ----
+
+#[test]
+fn refresh_keys_and_fresh_sessions_do_nothing() {
+    let (r, t) = harness().refresh(no_net(), NOW, &keys_stored()).unwrap();
+    assert!(matches!(r, Refreshed::Unchanged));
+    assert!(t.requests.is_empty());
+    let (r, t) = harness().refresh(no_net(), NOW, &role_stored(NOW + 3000)).unwrap();
+    assert!(matches!(r, Refreshed::Unchanged));
+    assert!(t.requests.is_empty());
+}
+
+#[test]
+fn refresh_role_assumes_again() {
+    let n = net(vec![route("https://sts.amazonaws.com/", "Action=AssumeRole", || {
+        ok(&assume_role_xml(NOW + 3600))
+    })]);
+    let (r, t) = harness().refresh(n, NOW, &role_stored(NOW + 200)).unwrap();
+    let Refreshed::New(s) = r else { panic!("{r:?}") };
+    assert_eq!(s.expires_at, Some(NOW + 3600));
+    assert_eq!(s.secrets, v(&[("secret_access_key", SK)]));
+    assert!(s.fields.contains(&("account_id".into(), ACCOUNT.into())));
+    assert_eq!(t.requests.len(), 1);
+}
+
+#[test]
+fn refresh_role_refused_needs_reauth_and_says_why_without_secrets() {
+    let msg = format!("User is not authorized; token {TMP_TOKEN} key {SK}");
+    let n = net(vec![route("https://sts.amazonaws.com/", "", move || {
+        status(403, &sts_error("AccessDenied", &msg))
+    })]);
+    let (r, t) = harness().refresh(n, NOW, &role_stored(NOW + 100)).unwrap();
+    let Refreshed::NeedsReauth(m) = r else { panic!("{r:?}") };
+    assert!(m.contains("AccessDenied"), "{m}");
+    assert_clean(&m);
+    assert_trace_clean(&t);
+}
+
+#[test]
+fn refresh_role_transient_failures_leave_it_unchanged() {
+    for resp in [
+        status(500, ""),
+        status(400, &sts_error("Throttling", "Rate exceeded")),
+        Err("timeout".to_string()),
+        ok("garbage"),
+    ] {
+        let resp = Mutex::new(Some(resp));
+        let n = Net::new(move |_| resp.lock().unwrap().take().unwrap());
+        let (r, t) = harness().refresh(n, NOW, &role_stored(NOW + 100)).unwrap();
+        assert!(matches!(r, Refreshed::Unchanged), "{r:?}");
+        assert!(t.logs.iter().any(|l| l.contains("refresh failed")));
+        assert_trace_clean(&t);
+    }
+}
+
+#[test]
+fn refresh_of_a_tampered_credential_needs_reauth() {
+    let mut s = role_stored(NOW + 100);
+    s.fields.retain(|(k, _)| k != "role_arn");
+    let (r, t) = harness().refresh(no_net(), NOW, &s).unwrap();
+    assert!(matches!(r, Refreshed::NeedsReauth(_)));
+    assert!(t.requests.is_empty());
+}
+
+// ---- SSO ----
+
+fn sso_input() -> Vec<(String, String)> {
+    v(&[
+        ("mode", "sso"),
+        ("start_url", START_URL),
+        ("sso_region", "eu-west-1"),
+        ("account_id", ACCOUNT),
+        ("role_name", "PowerUser"),
+    ])
+}
+
+fn register_route() -> Route {
+    route("https://oidc.eu-west-1.amazonaws.com/client/register", "", || {
+        ok(&format!(
+            r#"{{"clientId":"client-123","clientSecret":"{CLIENT_SECRET}","clientIdIssuedAt":{NOW},"clientSecretExpiresAt":{}}}"#,
+            NOW + 90 * 86_400
+        ))
+    })
+}
+
+fn device_route(complete: &'static str) -> Route {
+    route(
+        "https://oidc.eu-west-1.amazonaws.com/device_authorization",
+        START_URL,
+        move || {
+            ok(&format!(
+                r#"{{"deviceCode":"{DEVICE_CODE}","userCode":"ABCD-EFGH","verificationUri":"https://device.sso.eu-west-1.amazonaws.com/","verificationUriComplete":"{complete}","expiresIn":600,"interval":1}}"#
+            ))
+        },
+    )
+}
+
+fn role_credentials_route(expires: u64) -> Route {
+    route(
+        "https://portal.sso.eu-west-1.amazonaws.com/federation/credentials?account_id=123456789012&role_name=PowerUser",
+        "",
+        move || {
+            ok(&format!(
+                r#"{{"roleCredentials":{{"accessKeyId":"{TMP_AK}","secretAccessKey":"{TMP_SK}","sessionToken":"{TMP_TOKEN}","expiration":{}}}}}"#,
+                expires * 1000
+            ))
+        },
+    )
+}
+
+fn start_sso() -> (Vec<u8>, Trace) {
+    let n = net(vec![
+        register_route(),
+        device_route("https://device.sso.eu-west-1.amazonaws.com/?user_code=ABCD-EFGH"),
+    ]);
+    let (step, t) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
+    let Step::DeviceCode(d) = step else { panic!("{step:?}") };
+    assert_eq!(d.user_code, "ABCD-EFGH");
+    assert_eq!(
+        d.verification_url,
+        "https://device.sso.eu-west-1.amazonaws.com/?user_code=ABCD-EFGH"
+    );
+    assert_eq!(d.interval_s, 5, "AWS's 1 s is raised to the 5 s floor");
+    assert_eq!(d.expires_in_s, 600);
+    assert!(d.continuation.len() <= 16 * 1024);
+    (d.continuation, t)
+}
+
+fn token_answer(status_code: u16, error: &str) -> Result<HttpResp, String> {
+    Ok(HttpResp {
+        status: status_code,
+        headers: vec![],
+        body: format!(r#"{{"error":"{error}","error_description":"x"}}"#).into_bytes(),
+    })
+}
+
+#[test]
+fn sso_sign_in_by_device_code() {
+    let (cont, t) = start_sso();
+    let bodies: Vec<String> = t
+        .requests
+        .iter()
+        .map(|(r, _)| String::from_utf8_lossy(&r.body).to_string())
+        .collect();
+    assert_eq!(
+        bodies[0],
+        r#"{"clientName":"lid","clientType":"public","scopes":["sso:account:access"]}"#
+    );
+    assert!(bodies[1].contains(START_URL));
+    assert_trace_clean(&t);
+
+    // Pending, then slow down.
+    for (err, slow) in [("authorization_pending", false), ("slow_down", true)] {
+        let n = net(vec![route(
+            "https://oidc.eu-west-1.amazonaws.com/token",
+            DEVICE_CODE,
+            move || token_answer(400, err),
+        )]);
+        let (step, _) = harness()
+            .command(n, NOW + 5, "connect", &[], None, Some(&cont))
+            .unwrap();
+        assert!(matches!(step, Step::Pending(s) if s == slow), "{step:?}");
+    }
+
+    // Done: the token, the role's credentials, then GetCallerIdentity with them.
+    let n = net(vec![
+        route(
+            "https://oidc.eu-west-1.amazonaws.com/token",
+            "urn:ietf:params:oauth:grant-type:device_code",
+            || {
+                ok(&format!(
+                    r#"{{"accessToken":"{ACCESS_TOKEN}","tokenType":"Bearer","expiresIn":28800,"refreshToken":"{REFRESH_TOKEN}"}}"#
+                ))
+            },
+        ),
+        role_credentials_route(NOW + 3600),
+        route(
+            "https://sts.eu-west-1.amazonaws.com/?Action=GetCallerIdentity",
+            "",
+            || ok(&caller_xml()),
+        ),
+    ]);
+    let (step, t) = harness()
+        .command(n, NOW + 10, "connect", &[], None, Some(&cont))
+        .unwrap();
+    let Step::Store(s) = step else { panic!("{step:?}") };
+    assert!(s.secrets.is_empty(), "tokens live in state only");
+    assert_eq!(
+        s.fields,
+        sso_input()
+            .into_iter()
+            .take(1)
+            .chain(sso_input().into_iter().skip(1))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(s.expires_at, Some(NOW + 3600));
+    let st = State::decode(&s.state).unwrap();
+    let sso = st.sso.unwrap();
+    assert_eq!(
+        (sso.access_token.as_str(), sso.refresh_token.as_deref()),
+        (ACCESS_TOKEN, Some(REFRESH_TOKEN))
+    );
+    assert_eq!(sso.access_token_expires_at, NOW + 10 + 28800);
+    let portal = &t.requests[1].0;
+    assert!(
+        portal
+            .headers
+            .contains(&("x-amz-sso_bearer_token".into(), ACCESS_TOKEN.into()))
+    );
+    assert_trace_clean(&t);
+
+    // The credential then signs Bedrock requests with the role's session.
+    let (r, _) = harness()
+        .apply(
+            NOW + 20,
+            &Request {
+                method: "GET".into(),
+                url: BEDROCK_REQUESTS[4].1.into(),
+                body_sha256: Some(sha256_hex(b"")),
+            },
+            &s,
+        )
+        .unwrap();
+    assert!(
+        r.unwrap()
+            .iter()
+            .any(|(k, v)| k == "x-amz-security-token" && v == TMP_TOKEN)
+    );
+}
+
+#[test]
+fn sso_sign_in_refusals() {
+    let (cont, _) = start_sso();
+    for (err, want) in [("access_denied", "access_denied"), ("expired_token", "expired_token")] {
+        let n = net(vec![route(
+            "https://oidc.eu-west-1.amazonaws.com/token",
+            "",
+            move || token_answer(400, err),
+        )]);
+        let (step, _) = harness()
+            .command(n, NOW + 5, "connect", &[], None, Some(&cont))
+            .unwrap();
+        let Step::Error(e) = step else { panic!("{step:?}") };
+        assert!(e.contains(want), "{e}");
+        assert_clean(&e);
+    }
+    // Expired, tampered, for another command, garbage, oversized.
+    let (step, t) = harness()
+        .command(no_net(), NOW + 601, "connect", &[], None, Some(&cont))
+        .unwrap();
+    assert!(
+        matches!(&step, Step::Error(e) if e.contains("expired")) && t.requests.is_empty(),
+        "{step:?}"
+    );
+    let tampered = String::from_utf8(cont.clone())
+        .unwrap()
+        .replace("eu-west-1", "us-east-1")
+        .replace(START_URL, "https://169.254.169.254/start");
+    let (step, t) = harness()
+        .command(no_net(), NOW + 5, "connect", &[], None, Some(tampered.as_bytes()))
+        .unwrap();
+    assert!(matches!(step, Step::Error(_)) && t.requests.is_empty());
+    let (step, _) = harness()
+        .command(no_net(), NOW + 5, "sign_in_again", &[], None, Some(&cont))
+        .unwrap();
+    assert!(matches!(step, Step::Error(_)));
+    let (step, _) = harness()
+        .command(no_net(), NOW + 5, "connect", &[], None, Some(b"garbage"))
+        .unwrap();
+    assert!(matches!(step, Step::Error(_)));
+    assert!(
+        harness()
+            .command(no_net(), NOW + 5, "connect", &[], None, Some(&vec![b'x'; 17 * 1024]))
+            .is_err()
+    );
+    // A different account in the role's credentials than the one asked for.
+    let n = net(vec![
+        route("https://oidc.eu-west-1.amazonaws.com/token", "", || {
+            ok(&format!(r#"{{"accessToken":"{ACCESS_TOKEN}","expiresIn":3600}}"#))
+        }),
+        role_credentials_route(NOW + 3600),
+        route("https://sts.eu-west-1.amazonaws.com/", "", || {
+            ok(&caller_xml().replace(ACCOUNT, "999999999999"))
+        }),
+    ]);
+    let (step, _) = harness()
+        .command(n, NOW + 5, "connect", &[], None, Some(&cont))
+        .unwrap();
+    assert!(
+        matches!(&step, Step::Error(e) if e.contains("another account")),
+        "{step:?}"
+    );
+}
+
+#[test]
+fn sso_verification_url_must_be_aws() {
+    // A hostile complete URL falls back to the plain one, which is AWS's.
+    let n = net(vec![
+        register_route(),
+        device_route("https://evil.example/?user_code=ABCD-EFGH"),
+    ]);
+    let (step, _) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
+    let Step::DeviceCode(d) = step else { panic!("{step:?}") };
+    assert_eq!(d.verification_url, "https://device.sso.eu-west-1.amazonaws.com/");
+    // Both hostile: refused.
+    let n = net(vec![
+        register_route(),
+        route("https://oidc.eu-west-1.amazonaws.com/device_authorization", "", || {
+            ok(
+                r#"{"deviceCode":"d-1234","userCode":"ABCD","verificationUri":"https://amazonaws.com.evil.example/","expiresIn":600,"interval":5}"#,
+            )
+        }),
+    ]);
+    let (step, _) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
+    assert!(matches!(step, Step::Error(_)), "{step:?}");
+}
+
+fn sso_stored(session_expires: u64, access_expires: u64) -> Stored {
+    let state = State {
+        v: 1,
+        session: Some(Session {
+            access_key_id: TMP_AK.into(),
+            secret_access_key: TMP_SK.into(),
+            session_token: TMP_TOKEN.into(),
+            expires_at: session_expires,
+        }),
+        sso: Some(aws::state::Sso {
+            client_id: "client-123".into(),
+            client_secret: CLIENT_SECRET.into(),
+            client_expires_at: NOW + 86_400,
+            access_token: ACCESS_TOKEN.into(),
+            access_token_expires_at: access_expires,
+            refresh_token: Some(REFRESH_TOKEN.into()),
+        }),
+    };
+    let (fields, _) = (sso_input(), ());
+    Stored {
+        secrets: vec![],
+        fields,
+        state: state.encode().unwrap(),
+        expires_at: Some(session_expires),
+    }
+}
+
+#[test]
+fn refresh_sso_with_a_live_access_token_gets_role_credentials() {
+    let n = net(vec![role_credentials_route(NOW + 3600)]);
+    let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 3000)).unwrap();
+    let Refreshed::New(s) = r else { panic!("{r:?}") };
+    assert_eq!(s.expires_at, Some(NOW + 3600));
+    assert_eq!(t.requests.len(), 1);
+}
+
+#[test]
+fn refresh_sso_renews_the_access_token_first() {
+    let n = net(vec![
+        route(
+            "https://oidc.eu-west-1.amazonaws.com/token",
+            "\"grantType\":\"refresh_token\"",
+            || ok(r#"{"accessToken":"newAccessTokenSECRET","expiresIn":3600}"#),
+        ),
+        role_credentials_route(NOW + 3600),
+    ]);
+    let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+    let Refreshed::New(s) = r else { panic!("{r:?}") };
+    let sso = State::decode(&s.state).unwrap().sso.unwrap();
+    assert_eq!(sso.access_token, "newAccessTokenSECRET");
+    assert_eq!(
+        sso.refresh_token.as_deref(),
+        Some(REFRESH_TOKEN),
+        "kept when AWS sends none"
+    );
+    assert_eq!(t.requests.len(), 2);
+    assert!(
+        t.requests[1]
+            .0
+            .headers
+            .contains(&("x-amz-sso_bearer_token".into(), "newAccessTokenSECRET".into()))
+    );
+}
+
+#[test]
+fn refresh_sso_refused_needs_reauth() {
+    let n = net(vec![route("https://oidc.eu-west-1.amazonaws.com/token", "", || {
+        token_answer(400, "invalid_grant")
+    })]);
+    let (r, _) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+    assert!(
+        matches!(&r, Refreshed::NeedsReauth(m) if m.contains("invalid_grant")),
+        "{r:?}"
+    );
+    let n = net(vec![route("https://portal.sso.eu-west-1.amazonaws.com/", "", || {
+        Ok(HttpResp {
+            status: 401,
+            headers: vec![],
+            body: br#"{"message":"Session token not found or invalid"}"#.to_vec(),
+        })
+    })]);
+    let (r, _) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 3000)).unwrap();
+    assert!(matches!(&r, Refreshed::NeedsReauth(m) if m.contains("401")), "{r:?}");
+    // No refresh token and the access token expired: sign in again, no request.
+    let mut s = sso_stored(NOW + 100, NOW + 30);
+    let mut st = State::decode(&s.state).unwrap();
+    st.sso.as_mut().unwrap().refresh_token = None;
+    s.state = st.encode().unwrap();
+    let (r, t) = harness().refresh(no_net(), NOW, &s).unwrap();
+    assert!(matches!(r, Refreshed::NeedsReauth(_)) && t.requests.is_empty());
+}
+
+#[test]
+fn sign_in_again_restarts_from_the_stored_settings() {
+    let n = net(vec![
+        register_route(),
+        device_route("https://device.sso.eu-west-1.amazonaws.com/?user_code=ABCD-EFGH"),
+    ]);
+    let (step, _) = harness()
+        .command(
+            n,
+            NOW,
+            "sign_in_again",
+            &[],
+            Some(&sso_stored(NOW - 10, NOW - 10)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::DeviceCode(_)), "{step:?}");
+    let n = net(vec![
+        route("https://sts.amazonaws.com/", "Action=AssumeRole", || {
+            ok(&assume_role_xml(NOW + 3600))
+        }),
+        route("https://sts.amazonaws.com/?Action=GetCallerIdentity", "", || {
+            ok(&caller_xml())
+        }),
+    ]);
+    let (step, _) = harness()
+        .command(n, NOW, "sign_in_again", &[], Some(&role_stored(NOW - 10)), None)
+        .unwrap();
+    assert!(matches!(step, Step::Store(_)), "{step:?}");
+    let (step, _) = harness()
+        .command(no_net(), NOW, "sign_in_again", &[], None, None)
+        .unwrap();
+    assert!(matches!(step, Step::Error(_)));
+    let (step, _) = harness()
+        .command(no_net(), NOW, "connect", &sso_input(), Some(&keys_stored()), None)
+        .unwrap();
+    assert!(matches!(step, Step::Error(_)));
+}
+
+#[test]
+fn the_component_imports_only_the_host_interface() {
+    let engine = lid_aws_harness::engine().unwrap();
+    let c = wasmtime::component::Component::from_file(&engine, aws_component()).unwrap();
+    let imports: Vec<String> = c
+        .component_type()
+        .imports(&engine)
+        .map(|(n, _)| n.to_string())
+        .collect();
+    assert_eq!(
+        imports,
+        ["lid:credential-type/host@0.1.0", "lid:credential-type/types@0.1.0"]
+    );
+    let n = harness().needs();
+    assert!(n.instances <= 8 && n.memories == 1, "{n:?}");
+}

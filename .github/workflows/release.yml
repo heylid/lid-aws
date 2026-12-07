@@ -1,0 +1,75 @@
+# A release: pushing a tag vX.Y.Z (X.Y.Z = the version in each type's Cargo.toml) builds every
+# credential type reproducibly (two builds from scratch, compared), runs the tests on the built
+# components, and publishes a GitHub release with <type>-X.Y.Z.wasm and SHA256SUMS (contract §4).
+# lid-credentials pins a release by URL and sha256 (its credential-types.toml).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: The tag is the types' version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag $TAG is not vX.Y.Z"
+            exit 1
+          fi
+          for manifest in credential-types/*/Cargo.toml; do
+            crate_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest" | head -1)
+            if [ "$crate_version" != "$version" ]; then
+              echo "::error file=$manifest::version $crate_version, tag $TAG"
+              exit 1
+            fi
+          done
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+      # Two builds from scratch, at different paths: they must give the same bytes.
+      - name: Reproducible build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          scripts/repro.sh "$VERSION"
+          mkdir -p dist
+          cp target/repro/one/src/dist/* dist/
+          cat dist/SHA256SUMS
+
+      - name: Tests on the built components
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: LID_AWS_WASM="$PWD/dist/aws-$VERSION.wasm" cargo test --workspace --locked
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$TAG" dist/*.wasm dist/SHA256SUMS \
+            --title "$TAG" \
+            --notes "Credential types built from $(git rev-parse HEAD). SHA-256:
+
+          \`\`\`
+          $(cat dist/SHA256SUMS)
+          \`\`\`"
