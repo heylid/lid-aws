@@ -1658,3 +1658,19 @@ fn the_component_imports_only_the_host_interface() {
     let n = harness().needs();
     assert!(n.instances <= 8 && n.memories == 1, "{n:?}");
 }
+
+/// AWS refusing the start URL, or the account and role, says which input, never its value.
+#[test]
+fn sso_invalid_input_names_the_input_without_echoing_it() {
+    let n = net(vec![
+        register_route(),
+        route("https://oidc.eu-west-1.amazonaws.com/device_authorization", "", || {
+            token_answer(400, "invalid_request")
+        }),
+    ]);
+    let (step, _) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
+    let Step::Error(e) = step else { panic!("{step:?}") };
+    assert_eq!(e.kind, ErrorKind::Refused);
+    assert!(e.message.contains("did not accept the start URL"), "{}", e.message);
+    assert!(!e.message.contains("1234567890"), "{}", e.message);
+}

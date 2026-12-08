@@ -93,7 +93,10 @@ fn oauth_error(r: &HttpResp) -> (String, String) {
     (code, desc)
 }
 
-fn failure(red: &Redactor, what: &str, r: &HttpResp) -> Fail {
+/// `input` names what the user gave that this call sends (the start URL; the account and role),
+/// if any: AWS's `invalid_request` or 404 on such a call is a refusal of it (a choice: it could
+/// also be the type's own request, but the user can only change their input).
+fn failure(red: &Redactor, what: &str, r: &HttpResp, input: Option<&str>) -> Fail {
     let (code, desc) = oauth_error(r);
     let code = red.clean(&code, 64);
     let desc = red.clean(&desc, UPSTREAM_MAX);
@@ -111,13 +114,24 @@ fn failure(red: &Redactor, what: &str, r: &HttpResp) -> Fail {
         code.as_str(),
         "invalid_grant" | "expired_token" | "invalid_client" | "unauthorized_client" | "access_denied"
     ) || matches!(r.status, 401 | 403);
-    // AWS calling the input invalid (a start URL that is not an instance, an unknown account or
-    // role) is the user's to fix too.
-    let invalid_input = code == "invalid_request" || r.status == 404;
+    let invalid_input = input.is_some() && (code == "invalid_request" || r.status == 404);
+    if invalid_input && !transient(r.status) {
+        // Says which input, never its value; AWS's own text follows only if it gave one.
+        let subject = input.unwrap_or("the start URL, account or role");
+        let mut m = format!("{what}: AWS did not accept {subject} ({}", r.status);
+        if !code.is_empty() {
+            m.push(' ');
+            m.push_str(&code);
+        }
+        m.push(')');
+        if !desc.is_empty() {
+            m.push_str(": ");
+            m.push_str(&desc);
+        }
+        return Fail::Refused(m);
+    }
     if auth && !transient(r.status) {
         Fail::Auth(text)
-    } else if invalid_input && !transient(r.status) {
-        Fail::Refused(text)
     } else {
         Fail::Other(text)
     }
@@ -149,7 +163,7 @@ pub fn register_client<H: Host>(h: &mut H, red: &Redactor, region: &str) -> Resu
     let body = json!({"clientName": "lid", "clientType": "public", "scopes": ["sso:account:access"]});
     let r = post_json(h, red, WHAT, region, "/client/register", body)?;
     if r.status != 200 {
-        return Err(failure(red, WHAT, &r));
+        return Err(failure(red, WHAT, &r, None));
     }
     let c: R = parse(WHAT, &r)?;
     if !token_ok(&c.client_id) || !token_ok(&c.client_secret) || c.client_secret_expires_at <= h.now() {
@@ -215,7 +229,7 @@ pub fn start_device<H: Host>(
     let body = json!({"clientId": client.id, "clientSecret": client.secret, "startUrl": start_url});
     let r = post_json(h, red, WHAT, region, "/device_authorization", body)?;
     if r.status != 200 {
-        return Err(failure(red, WHAT, &r));
+        return Err(failure(red, WHAT, &r, Some("the start URL")));
     }
     let d: R = parse(WHAT, &r)?;
     let url = match d.verification_uri_complete {
@@ -286,7 +300,7 @@ pub fn poll_device<H: Host>(
     match oauth_error(&r).0.as_str() {
         "authorization_pending" if r.status == 400 => Ok(Poll::Pending),
         "slow_down" if r.status == 400 => Ok(Poll::SlowDown),
-        _ => Err(failure(red, WHAT, &r)),
+        _ => Err(failure(red, WHAT, &r, None)),
     }
 }
 
@@ -306,7 +320,7 @@ pub fn refresh_token<H: Host>(
     });
     let r = post_json(h, red, WHAT, region, "/token", body)?;
     if r.status != 200 {
-        return Err(failure(red, WHAT, &r));
+        return Err(failure(red, WHAT, &r, None));
     }
     tokens(h.now(), WHAT, &r, Some(refresh))
 }
@@ -346,7 +360,7 @@ pub fn role_credentials<H: Host>(
     };
     let r = send(h, red, WHAT, req)?;
     if r.status != 200 {
-        return Err(failure(red, WHAT, &r));
+        return Err(failure(red, WHAT, &r, Some("the account or role")));
     }
     let c: R = parse(WHAT, &r)?;
     let s = Session {

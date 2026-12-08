@@ -58,6 +58,13 @@ pub const MAX_RESPONSE: usize = 64 * 1024;
 
 /// Sends a request; a host error, a redirect (never followed) or an oversized answer is `Other`.
 pub fn send<H: Host>(h: &mut H, red: &Redactor, what: &str, req: HttpReq) -> Result<HttpResp, Fail> {
+    // `*.awsapps.com` is a host pattern only so the sign-in link may be shown (amendment 5.3):
+    // the type never calls such a host, whatever the host would allow.
+    if is_awsapps(&req.url) {
+        return Err(Fail::Other(format!(
+            "{what}: the request is refused (not an AWS API host)"
+        )));
+    }
     match h.http(req) {
         Err(reason) => Err(Fail::Other(format!(
             "{what}: the request failed ({})",
@@ -75,7 +82,71 @@ pub fn send<H: Host>(h: &mut H, red: &Redactor, what: &str, req: HttpReq) -> Res
     }
 }
 
+/// Whether a URL's host is on `awsapps.com` (or unparsable as `https://<host>/...`).
+pub fn is_awsapps(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return true;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host == "awsapps.com" || host.ends_with(".awsapps.com")
+}
+
 /// Retrying may help: throttled or a server error.
 pub fn transient(status: u16) -> bool {
     status == 429 || status >= 500
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake(Vec<String>);
+    impl Host for Fake {
+        fn http(&mut self, req: HttpReq) -> Result<HttpResp, String> {
+            self.0.push(req.url);
+            Err("fake".into())
+        }
+        fn now(&self) -> u64 {
+            0
+        }
+        fn log(&mut self, _: &str) {}
+    }
+
+    fn req(url: &str) -> HttpReq {
+        HttpReq {
+            method: "GET".into(),
+            url: url.into(),
+            headers: vec![],
+            body: vec![],
+        }
+    }
+
+    #[test]
+    fn the_type_never_calls_an_awsapps_host() {
+        let red = Redactor::default();
+        for url in [
+            "https://d-1234567890.awsapps.com/start/",
+            "https://D-1234567890.AWSAPPS.COM/start/",
+            "https://d-1234567890.awsapps.com./start/",
+            "https://d-1234567890.awsapps.com:443/x",
+            "https://user@d-1234567890.awsapps.com/x",
+            "https://awsapps.com/",
+            "http://x.example/",
+        ] {
+            let mut h = Fake(vec![]);
+            let r = send(&mut h, &red, "X", req(url));
+            assert!(matches!(r, Err(Fail::Other(_))), "{url}");
+            assert!(h.0.is_empty(), "{url}: the host was called");
+        }
+        let mut h = Fake(vec![]);
+        let _ = send(&mut h, &red, "X", req("https://oidc.eu-west-1.amazonaws.com/token"));
+        assert_eq!(h.0.len(), 1);
+    }
 }

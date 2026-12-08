@@ -12,6 +12,13 @@ the epoch, from the host's `now()`.
   lets the credential and the type's requests reach only these (not S3 buckets, API Gateway or
   `ec2-…` names, which customers control); headers `authorization`, `x-amz-date`,
   `x-amz-security-token`, `x-amz-content-sha256` (declared; the last is never set today);
+  `*.awsapps.com`, which is there for one reason: the IAM Identity Center sign-in link
+  (`https://<alias>.awsapps.com/start/#/device?user_code=...`, amendment 5.3) must match a host
+  pattern to be shown. The type never calls such a host (`net::send` refuses it before the
+  host is asked), never signs for it (`apply` refuses every host that is not a Bedrock one) and
+  never injects anything for it. The pattern does widen the host's match for `http-request` and
+  for the forward to every awsapps.com alias (anyone can register one); the type uses neither
+  for it, and the forward carries no header for it because `apply` refuses;
   `body-hash: true`; delivery `proxy`; `on-response: false` (the host never calls it).
 - Commands: `connect` (new credential) and `sign_in_again` (existing: runs `connect` again from
   the stored settings, for a credential in `needs_reauth`).

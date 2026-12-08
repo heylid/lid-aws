@@ -43,8 +43,9 @@ pub const HOST_PATTERNS: &[&str] = &[
     "oidc.*.amazonaws.com",
     "portal.sso.*.amazonaws.com",
     "device.sso.*.amazonaws.com",
-    // Only to show the sign-in link (the user is sent there; the type never fetches, signs or
-    // injects for it; amendment 5.3).
+    // Only so the sign-in link may be shown (amendment 5.3). The type never calls, signs or injects
+    // for such a host (`net::send` and `bedrock_target` refuse it), though the host's allow-list
+    // for `http-request` and the forward does match it.
     "*.awsapps.com",
 ];
 pub const HEADERS: &[&str] = &[
