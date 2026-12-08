@@ -23,9 +23,10 @@ pub mod xml;
 
 use serde::{Deserialize, Serialize};
 
+pub use bindings::lid::credential_type::types::ErrorKind;
 pub use bindings::lid::credential_type::types::{
     AppliesTo, CommandDef, Delivery, DeviceCode, Field, FieldKind, OnResponseResult, Refreshed, Request, ResponseMeta,
-    Step, Stored, TypeMetadata,
+    Step, StepError, Stored, TypeMetadata,
 };
 use fields::{Config, SsoConfig};
 use net::{Fail, Host};
@@ -42,6 +43,9 @@ pub const HOST_PATTERNS: &[&str] = &[
     "oidc.*.amazonaws.com",
     "portal.sso.*.amazonaws.com",
     "device.sso.*.amazonaws.com",
+    // Only to show the sign-in link (the user is sent there; the type never fetches, signs or
+    // injects for it; amendment 5.3).
+    "*.awsapps.com",
 ];
 pub const HEADERS: &[&str] = &[
     "authorization",
@@ -143,6 +147,27 @@ struct Continuation {
 
 // ---- commands ----
 
+/// An error step for what the user gave or AWS refusing it (`type_error`, 422).
+fn refused(message: impl Into<String>) -> Step {
+    Step::Error(StepError {
+        kind: ErrorKind::Refused,
+        message: message.into(),
+    })
+}
+
+/// A failure as a step (amendment 5.2): `Auth` and `Refused` are the user's to fix; `Other` is the
+/// provider's (unreachable, throttling, failing, an answer the type can't read).
+fn fail_step(f: Fail) -> Step {
+    let kind = match &f {
+        Fail::Auth(_) | Fail::Refused(_) => ErrorKind::Refused,
+        Fail::Other(_) => ErrorKind::Provider,
+    };
+    Step::Error(StepError {
+        kind,
+        message: f.message(),
+    })
+}
+
 pub fn command<H: Host>(
     h: &mut H,
     name: &str,
@@ -154,29 +179,29 @@ pub fn command<H: Host>(
         ("connect" | "sign_in_again", Some(c)) => poll(h, name, existing, c),
         ("connect", None) => {
             if existing.is_some() {
-                return Step::Error("connect is for a new credential".into());
+                return refused("connect is for a new credential");
             }
             if input.is_empty() {
                 return Step::Form((fields::metadata_fields(), Vec::new()));
             }
             match Config::from_values(input) {
                 Ok(cfg) => start(h, name, cfg),
-                Err(e) => Step::Error(e),
+                Err(e) => refused(e),
             }
         }
         ("sign_in_again", None) => {
             let Some(existing) = existing else {
-                return Step::Error("sign_in_again is for an existing credential".into());
+                return refused("sign_in_again is for an existing credential");
             };
             if !input.is_empty() {
-                return Step::Error("sign_in_again takes no values".into());
+                return refused("sign_in_again takes no values");
             }
             match Config::from_stored(&existing.fields, &existing.secrets) {
                 Ok(cfg) => start(h, name, cfg),
-                Err(e) => Step::Error(format!("the stored credential is invalid ({e}); connect it again")),
+                Err(e) => refused(format!("the stored credential is invalid ({e}); connect it again")),
             }
         }
-        _ => Step::Error("unknown command".into()),
+        _ => refused("unknown command"),
     }
 }
 
@@ -187,7 +212,7 @@ fn start<H: Host>(h: &mut H, command: &str, cfg: Config) -> Step {
         Config::Role { .. } => connect_role(h, &red, &cfg),
         Config::Sso(sso) => return start_sso(h, &red, command, sso),
     };
-    res.unwrap_or_else(|f| Step::Error(f.message()))
+    res.unwrap_or_else(fail_step)
 }
 
 fn stored(cfg: &Config, account: Option<String>, state: &State, expires_at: Option<u64>) -> Result<Stored, Fail> {
@@ -211,7 +236,7 @@ fn connect_keys<H: Host>(h: &mut H, red: &Redactor, cfg: &Config) -> Result<Step
         unreachable!()
     };
     let creds = base_creds(cfg).expect("keys");
-    let account = sts::caller_account(h, red, &creds, &sts::endpoint(partition).map_err(Fail::Other)?)?;
+    let account = sts::caller_account(h, red, &creds, &sts::endpoint(partition).map_err(Fail::Refused)?)?;
     Ok(Step::Store(stored(
         cfg,
         Some(account),
@@ -251,7 +276,7 @@ fn connect_role<H: Host>(h: &mut H, red: &Redactor, cfg: &Config) -> Result<Step
     let mut red2 = redactor(Some(cfg), None);
     red2.add(&session.secret_access_key);
     red2.add(&session.session_token);
-    let ep = sts::endpoint(sts::partition_of_arn(role_arn)).map_err(Fail::Other)?;
+    let ep = sts::endpoint(sts::partition_of_arn(role_arn)).map_err(Fail::Refused)?;
     let account = sts::caller_account(h, &red2, &session_creds(&session), &ep)?;
     let expires_at = session.expires_at;
     let state = State {
@@ -293,21 +318,21 @@ fn start_sso<H: Host>(h: &mut H, red: &Redactor, command: &str, sso: &SsoConfig)
             continuation,
         }))
     };
-    run(h).unwrap_or_else(|f| Step::Error(f.message()))
+    run(h).unwrap_or_else(fail_step)
 }
 
 fn poll<H: Host>(h: &mut H, command: &str, existing: Option<&Stored>, continuation: &[u8]) -> Step {
     const INVALID: &str = "this sign-in is no longer valid; start again";
     if continuation.len() > MAX_CONTINUATION {
-        return Step::Error(INVALID.into());
+        return refused(INVALID);
     }
     let Ok(c) = serde_json::from_slice::<Continuation>(continuation) else {
-        return Step::Error(INVALID.into());
+        return refused(INVALID);
     };
     let cfg = Config::Sso(c.sso.clone());
     let revalidated = Config::from_values(&cfg.to_stored().0);
     if c.v != 1 || c.command != command || revalidated.as_ref() != Ok(&cfg) {
-        return Step::Error(INVALID.into());
+        return refused(INVALID);
     }
     // The continuation belongs to this call: `connect` has no credential yet; `sign_in_again`'s
     // must be the credential the sign-in started from.
@@ -317,11 +342,11 @@ fn poll<H: Host>(h: &mut H, command: &str, existing: Option<&Stored>, continuati
         _ => false,
     };
     if !bound {
-        return Step::Error(INVALID.into());
+        return refused(INVALID);
     }
     let now = h.now();
     if now >= c.expires_at || now >= c.client_expires_at {
-        return Step::Error("the sign-in code expired; start again".into());
+        return refused("the sign-in code expired; start again");
     }
     let client = sso::Client {
         id: c.client_id,
@@ -352,10 +377,10 @@ fn poll<H: Host>(h: &mut H, command: &str, existing: Option<&Stored>, continuati
         )?;
         red.add(&session.secret_access_key);
         red.add(&session.session_token);
-        let ep = sts::regional(&c.sso.sso_region).map_err(Fail::Other)?;
+        let ep = sts::regional(&c.sso.sso_region).map_err(Fail::Refused)?;
         let account = sts::caller_account(h, &red, &session_creds(&session), &ep)?;
         if account != c.sso.account_id {
-            return Err(Fail::Other("the role's credentials are for another account".into()));
+            return Err(Fail::Refused("the role's credentials are for another account".into()));
         }
         let expires_at = session.expires_at;
         let state = State {
@@ -372,7 +397,7 @@ fn poll<H: Host>(h: &mut H, command: &str, existing: Option<&Stored>, continuati
         };
         Ok(Step::Store(stored(&cfg, None, &state, Some(expires_at))?))
     };
-    run(h).unwrap_or_else(|f| Step::Error(f.message()))
+    run(h).unwrap_or_else(fail_step)
 }
 
 // ---- refresh ----
@@ -414,7 +439,7 @@ pub fn refresh<H: Host>(h: &mut H, current: &Stored) -> Refreshed {
             }
             Refreshed::New(s)
         }
-        Err(Fail::Auth(m)) => Refreshed::NeedsReauth(m),
+        Err(Fail::Auth(m) | Fail::Refused(m)) => Refreshed::NeedsReauth(m),
         Err(Fail::Other(m)) => {
             // Transient: the host keeps the stored credential and retries with backoff; `apply`
             // refuses once the keys expire.

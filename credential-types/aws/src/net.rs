@@ -37,6 +37,9 @@ pub enum Fail {
     /// AWS refused the credential (or the sign-in): during `refresh`, the credential needs signing
     /// in again.
     Auth(String),
+    /// The type refuses what the user gave (a role of another account, an unsupported partition):
+    /// the user's to fix, like `Auth`, but nothing AWS said.
+    Refused(String),
     /// Anything else: the network, throttling, AWS's errors, an answer the type can't read.
     Other(String),
 }
@@ -44,7 +47,7 @@ pub enum Fail {
 impl Fail {
     pub fn message(self) -> String {
         match self {
-            Fail::Auth(m) | Fail::Other(m) => m,
+            Fail::Auth(m) | Fail::Refused(m) | Fail::Other(m) => m,
         }
     }
 }

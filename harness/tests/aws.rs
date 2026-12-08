@@ -11,8 +11,8 @@ use std::{
 use aws::state::{Session, State};
 use aws::util::{amz_datetime, base64, sha256_hex};
 use lid_aws_harness::{
-    AppliesTo, Harness, HttpReq, HttpResp, Net, OnResponseResult, Refreshed, Request, ResponseMeta, Step, Stored,
-    Trace, aws_component, user_message,
+    AppliesTo, ErrorKind, Harness, HttpReq, HttpResp, Net, OnResponseResult, Refreshed, Request, ResponseMeta, Step,
+    StepError, Stored, Trace, aws_component, user_message,
 };
 
 const NOW: u64 = 1_765_000_000;
@@ -194,7 +194,8 @@ fn metadata_is_the_contracts() {
             "sts.*.amazonaws.com",
             "oidc.*.amazonaws.com",
             "portal.sso.*.amazonaws.com",
-            "device.sso.*.amazonaws.com"
+            "device.sso.*.amazonaws.com",
+            "*.awsapps.com"
         ]
     );
     assert!(!m.on_response);
@@ -707,7 +708,10 @@ fn connect_keys_refused_by_aws_is_an_error_without_secrets() {
     })]);
     let input = v(&[("mode", "keys"), ("access_key_id", AK), ("secret_access_key", SK)]);
     let (step, t) = harness().command(n, NOW, "connect", &input, None, None).unwrap();
-    let Step::Error(e) = step else { panic!("{step:?}") };
+    let Step::Error(StepError { message: e, kind }) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(kind, ErrorKind::Refused, "AWS refusing the keys is the user's to fix");
     assert!(
         e.contains("403 InvalidClientTokenId") && e.contains("[redacted]"),
         "{e}"
@@ -838,7 +842,9 @@ fn connect_refuses_bad_values_before_any_request() {
     ];
     for input in cases {
         let (step, t) = harness().command(no_net(), NOW, "connect", &input, None, None).unwrap();
-        let Step::Error(e) = step else { panic!("{step:?}") };
+        let Step::Error(StepError { message: e, .. }) = step else {
+            panic!("{step:?}")
+        };
         assert!(t.requests.is_empty());
         assert_clean(&e);
         assert!(!e.contains(&long));
@@ -922,9 +928,14 @@ fn hostile_sts_answers_fail_cleanly() {
                 .expect("one request only: redirects are not followed")
         });
         let (step, t) = harness().command(n, NOW, "connect", &role_input(), None, None).unwrap();
-        let Step::Error(e) = step else {
+        let Step::Error(StepError { message: e, kind }) = step else {
             panic!("{what}: {step:?}")
         };
+        assert_eq!(
+            kind,
+            ErrorKind::Provider,
+            "{what}: AWS failing or unreadable is the provider's"
+        );
         assert!(e.contains(want), "{what}: {e}");
         assert!(e.chars().count() < 400, "{what}: {e}");
         assert_eq!(t.requests.len(), 1, "{what}");
@@ -939,7 +950,9 @@ fn an_upstream_message_is_cut_to_200_characters_and_printable() {
         status(403, &sts_error("AccessDenied", &msg))
     })]);
     let (step, _) = harness().command(n, NOW, "connect", &role_input(), None, None).unwrap();
-    let Step::Error(e) = step else { panic!() };
+    let Step::Error(StepError { message: e, .. }) = step else {
+        panic!()
+    };
     let tail = e.split(": ").last().unwrap();
     assert!(tail.chars().count() <= 201, "{}", tail.chars().count());
     assert!(!e.chars().any(char::is_control));
@@ -1207,7 +1220,9 @@ fn sso_sign_in_refusals() {
         let (step, _) = harness()
             .command(n, NOW + 5, "connect", &[], None, Some(&cont))
             .unwrap();
-        let Step::Error(e) = step else { panic!("{step:?}") };
+        let Step::Error(StepError { message: e, .. }) = step else {
+            panic!("{step:?}")
+        };
         assert!(e.contains(want), "{e}");
         assert_clean(&e);
     }
@@ -1216,7 +1231,7 @@ fn sso_sign_in_refusals() {
         .command(no_net(), NOW + 601, "connect", &[], None, Some(&cont))
         .unwrap();
     assert!(
-        matches!(&step, Step::Error(e) if e.contains("expired")) && t.requests.is_empty(),
+        matches!(&step, Step::Error(StepError { message: e, .. }) if e.contains("expired")) && t.requests.is_empty(),
         "{step:?}"
     );
     let tampered = String::from_utf8(cont.clone())
@@ -1254,7 +1269,7 @@ fn sso_sign_in_refusals() {
         .command(n, NOW + 5, "connect", &[], None, Some(&cont))
         .unwrap();
     assert!(
-        matches!(&step, Step::Error(e) if e.contains("another account")),
+        matches!(&step, Step::Error(StepError { message: e, kind: ErrorKind::Refused }) if e.contains("another account")),
         "{step:?}"
     );
 }
@@ -1288,9 +1303,18 @@ fn sso_verification_url_must_be_aws() {
         "https://device.sso.us-east-1.amazonaws.com/",
         "https://device.sso.eu-west-1.amazonaws.com.evil.example/",
         "https://device.sso.eu-west-1.amazonaws.com:8443/",
-        "https://d-1234567890.awsapps.com/start/#/device",
-        "https://device.sso.eu-west-1.amazonaws.com/#/x",
+        "https://device.sso.eu-west-1.amazonaws.com/#/x#y",
         "http://device.sso.eu-west-1.amazonaws.com/",
+        "http://d-1234567890.awsapps.com/start/#/device",
+        // another awsapps.com host than the start URL's
+        "https://d-9999999999.awsapps.com/start/#/device",
+        "https://awsapps.com/start/#/device",
+        "https://d-1234567890.awsapps.com.evil.example/start/#/device",
+        "https://d-1234567890.awsapps.com:8443/start/#/device",
+        "https://user@d-1234567890.awsapps.com/start/#/device",
+        "https://d-1234567890.awsapps.com@evil.example/start/#/device",
+        "https://evil.example/https://d-1234567890.awsapps.com/start",
+        "https://d-1234567890.awsapps.com/start/#/device?x=<script>",
     ] {
         let body = format!(
             r#"{{"deviceCode":"d-1234","userCode":"ABCD","verificationUri":"{bad}","expiresIn":600,"interval":5}}"#
@@ -1304,8 +1328,89 @@ fn sso_verification_url_must_be_aws() {
             ),
         ]);
         let (step, _) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
-        assert!(matches!(step, Step::Error(_)), "{bad}: {step:?}");
+        let Step::Error(e) = &step else {
+            panic!("{bad}: {step:?}")
+        };
+        assert_eq!(e.kind, ErrorKind::Provider, "{bad}");
+        assert!(e.message.contains("sign-in link"), "{bad}: {}", e.message);
+        assert!(
+            !e.message.contains("evil") && !e.message.contains("1234567890"),
+            "{bad}: {}",
+            e.message
+        );
     }
+}
+
+/// The human's failing path (amendment 5.3): IAM Identity Center answers with links on the start
+/// URL's own host, with a fragment (the shape of AWS's SDK documentation for
+/// `StartDeviceAuthorization`: `https://<alias>.awsapps.com/start/#/device?user_code=...`), a
+/// device code that is a long token and a user code that is not `ABCD-EFGH`.
+#[test]
+fn sso_start_accepts_the_real_identity_center_answer() {
+    const LONG_DEVICE: &str =
+        "yJraWQiOiJrZXktMTU2Njk2ODA4OCIsImFsZyI6IkhTMzIn0.EXAMPLE_DEVICE-CODE~with+chars/and=more";
+    const USER: &str = "makdfsk83yJraWQiOiJrZXktMTU2Njk2sImFsZyI6IkhTMzIn0EXAMPLEUSERCODE";
+    let answers = [
+        // verificationUriComplete on the start URL's host, with a fragment.
+        format!(
+            r#"{{"deviceCode":"{LONG_DEVICE}","userCode":"{USER}","verificationUri":"https://d-1234567890.awsapps.com/start/#/device","verificationUriComplete":"https://d-1234567890.awsapps.com/start/#/device?user_code={USER}","expiresIn":600,"interval":1}}"#
+        ),
+        // only verificationUri, on the start URL's host
+        format!(
+            r#"{{"deviceCode":"{LONG_DEVICE}","userCode":"QCFK-N451","verificationUri":"https://d-1234567890.awsapps.com/start/#/device","expiresIn":600,"interval":1}}"#
+        ),
+        // the regional device host, as the CLI prints it
+        format!(
+            r#"{{"deviceCode":"{LONG_DEVICE}","userCode":"QCFK-N451","verificationUri":"https://device.sso.eu-west-1.amazonaws.com/","verificationUriComplete":"https://device.sso.eu-west-1.amazonaws.com/?user_code=QCFK-N451","expiresIn":600,"interval":1}}"#
+        ),
+    ];
+    for body in answers {
+        let n = net(vec![
+            register_route(),
+            route(
+                "https://oidc.eu-west-1.amazonaws.com/device_authorization",
+                START_URL,
+                move || ok(&body),
+            ),
+        ]);
+        let (step, t) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
+        let Step::DeviceCode(d) = step else { panic!("{step:?}") };
+        assert!(d.verification_url.starts_with("https://"), "{}", d.verification_url);
+        assert!(d.continuation.len() <= 16 * 1024);
+        assert_trace_clean(&t);
+    }
+}
+
+/// The type never signs or injects anything for an `awsapps.com` host (amendment 5.3), though it
+/// lists `*.awsapps.com` so that the sign-in link may be shown: `apply` refuses it, and the only
+/// requests `command` makes go to `oidc.` and `portal.sso.` hosts.
+#[test]
+fn awsapps_hosts_are_never_signed_or_injected() {
+    let (meta, _) = harness().metadata().unwrap();
+    assert!(meta.host_patterns.iter().any(|p| p == "*.awsapps.com"));
+    for url in [
+        "https://d-1234567890.awsapps.com/start/",
+        "https://d-1234567890.awsapps.com/model/anthropic.claude-3/invoke",
+        "https://bedrock-runtime.awsapps.com/model/x/invoke",
+    ] {
+        let req = Request {
+            method: "POST".into(),
+            url: url.into(),
+            body_sha256: Some(sha256_hex(b"{}")),
+        };
+        let (r, trace) = harness().apply(NOW, &req, &sso_stored(NOW + 3600, NOW + 3600)).unwrap();
+        assert!(r.is_err(), "{url}: nothing may be signed or injected for it: {r:?}");
+        assert!(trace.requests.is_empty());
+    }
+    // The whole SSO start talks to oidc.<region> only.
+    let (_, t) = start_sso();
+    assert!(
+        t.requests
+            .iter()
+            .all(|(r, _)| r.url.starts_with("https://oidc.eu-west-1.amazonaws.com/")),
+        "{:?}",
+        t.requests.iter().map(|(r, _)| &r.url).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -1378,7 +1483,7 @@ fn keys_partition_and_temporary_keys() {
     ]);
     let (step, t) = harness().command(no_net(), NOW, "connect", &input, None, None).unwrap();
     assert!(
-        matches!(&step, Step::Error(e) if e.contains("ASIA")) && t.requests.is_empty(),
+        matches!(&step, Step::Error(StepError { message: e, .. }) if e.contains("ASIA")) && t.requests.is_empty(),
         "{step:?}"
     );
     let input = v(&[

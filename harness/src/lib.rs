@@ -43,8 +43,8 @@ pub mod bindings {
 pub use bindings::lid::credential_type::host::{HttpReq, HttpResp};
 use bindings::lid::credential_type::{host, types};
 pub use types::{
-    AppliesTo, CommandDef, Delivery, DeviceCode, Field, FieldKind, OnResponseResult, Refreshed, Request, ResponseMeta,
-    Step, Stored, TypeMetadata,
+    AppliesTo, CommandDef, Delivery, DeviceCode, ErrorKind, Field, FieldKind, OnResponseResult, Refreshed, Request,
+    ResponseMeta, Step, StepError, Stored, TypeMetadata,
 };
 
 pub const MEMORY: usize = 64 << 20;

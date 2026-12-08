@@ -111,8 +111,13 @@ fn failure(red: &Redactor, what: &str, r: &HttpResp) -> Fail {
         code.as_str(),
         "invalid_grant" | "expired_token" | "invalid_client" | "unauthorized_client" | "access_denied"
     ) || matches!(r.status, 401 | 403);
+    // AWS calling the input invalid (a start URL that is not an instance, an unknown account or
+    // role) is the user's to fix too.
+    let invalid_input = code == "invalid_request" || r.status == 404;
     if auth && !transient(r.status) {
         Fail::Auth(text)
+    } else if invalid_input && !transient(r.status) {
+        Fail::Refused(text)
     } else {
         Fail::Other(text)
     }
@@ -120,6 +125,12 @@ fn failure(red: &Redactor, what: &str, r: &HttpResp) -> Fail {
 
 fn unreadable(what: &str) -> Fail {
     Fail::Other(format!("{what}: AWS's answer is unreadable"))
+}
+
+fn unreadable_part(what: &str, part: &str) -> Fail {
+    Fail::Other(format!(
+        "{what}: AWS's answer is unreadable ({part} is not in the expected form)"
+    ))
 }
 
 fn parse<T: for<'a> Deserialize<'a>>(what: &str, r: &HttpResp) -> Result<T, Fail> {
@@ -151,20 +162,36 @@ pub fn register_client<H: Host>(h: &mut H, red: &Redactor, region: &str) -> Resu
     })
 }
 
-/// A verification URL the user may be sent to (it is shown, never fetched): exactly
-/// `https://device.sso.<region>.amazonaws.com`, then nothing, a path or a query; no port, user
-/// info or fragment; printable ASCII (contract amendment 2.3).
-pub fn verification_url_ok(u: &str, region: &str) -> bool {
-    let prefix = format!("https://device.sso.{region}.amazonaws.com");
-    let Some(rest) = u.strip_prefix(&prefix) else {
+/// A verification URL the user may be sent to (it is shown, never fetched; amendment 5.3): https
+/// on `device.sso.<region>.amazonaws.com` or on the start URL's own host (IAM Identity Center
+/// answers `https://<name>.awsapps.com/start/#/device?user_code=...`), then nothing, a path, a
+/// query or a fragment; no port or user info; printable ASCII, none of the characters a link
+/// could break out with.
+pub fn verification_url_ok(u: &str, region: &str, start_url: &str) -> bool {
+    let Some(rest) = u.strip_prefix("https://") else {
         return false;
     };
-    crate::fields::is_region(region)
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(host_end);
+    let start_host = start_url
+        .strip_prefix("https://")
+        .and_then(|r| r.split('/').next())
+        .unwrap_or("");
+    let host_ok = (!start_host.is_empty() && start_host.ends_with(".awsapps.com") && host == start_host)
+        || (crate::fields::is_region(region) && host == format!("device.sso.{region}.amazonaws.com"));
+    host_ok
         && u.len() <= 2048
-        && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
+        && (tail.is_empty() || tail.starts_with(['/', '?', '#']))
         && u.bytes().all(|b| {
-            b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^' | b'#')
+            b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^')
         })
+        && u.bytes().filter(|&b| b == b'#').count() <= 1
+}
+
+/// The user code is shown to the user to type or compare. AWS's own example is a long mixed-case
+/// alphanumeric string, real ones look like `QCFK-N451`: letters, digits and `-`, up to 128.
+fn user_code_ok(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 128 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 pub fn start_device<H: Host>(
@@ -192,14 +219,21 @@ pub fn start_device<H: Host>(
     }
     let d: R = parse(WHAT, &r)?;
     let url = match d.verification_uri_complete {
-        Some(u) if verification_url_ok(&u, region) => u,
+        Some(u) if verification_url_ok(&u, region, start_url) => u,
         _ => d.verification_uri,
     };
-    let user_code_ok = !d.user_code.is_empty()
-        && d.user_code.len() <= 64
-        && d.user_code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if !token_ok(&d.device_code) || !user_code_ok || !verification_url_ok(&url, region) || d.expires_in == 0 {
-        return Err(unreadable(WHAT));
+    // Each check names what failed, never the value (it may be a secret or the user's).
+    if !token_ok(&d.device_code) {
+        return Err(unreadable_part(WHAT, "the device code"));
+    }
+    if !user_code_ok(&d.user_code) {
+        return Err(unreadable_part(WHAT, "the user code"));
+    }
+    if !verification_url_ok(&url, region, start_url) {
+        return Err(unreadable_part(WHAT, "the sign-in link"));
+    }
+    if d.expires_in == 0 {
+        return Err(unreadable_part(WHAT, "the expiry"));
     }
     Ok(Device {
         device_code: d.device_code,

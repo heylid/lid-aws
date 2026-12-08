@@ -132,7 +132,7 @@ pub fn assume_role<H: Host>(
     session_name: &str,
 ) -> Result<Session, Fail> {
     const WHAT: &str = "Assuming the role";
-    let ep = endpoint(partition_of_arn(role_arn)).map_err(Fail::Auth)?;
+    let ep = endpoint(partition_of_arn(role_arn)).map_err(Fail::Refused)?;
     let duration = SESSION_SECONDS.to_string();
     let mut pairs = vec![
         ("Action", "AssumeRole"),
