@@ -11,8 +11,8 @@ use std::{
 use aws::state::{Session, State};
 use aws::util::{amz_datetime, base64, sha256_hex};
 use lid_aws_harness::{
-    AppliesTo, ErrorKind, Harness, HttpReq, HttpResp, Net, OnResponseResult, Refreshed, Request, ResponseMeta, Step,
-    StepError, Stored, Trace, aws_component, user_message,
+    AppliesTo, ErrorKind, Harness, HttpReq, HttpResp, Net, OnResponseResult, PayloadHash, Refreshed, Request,
+    ResponseMeta, Step, StepError, Stored, Trace, aws_component, user_message,
 };
 
 const NOW: u64 = 1_765_000_000;
@@ -188,17 +188,18 @@ fn metadata_is_the_contracts() {
     assert_eq!(m.slug, "aws");
     assert_eq!(
         m.host_patterns,
-        vec![
-            "bedrock-runtime.*.amazonaws.com",
-            "bedrock.*.amazonaws.com",
-            "sts.*.amazonaws.com",
-            "oidc.*.amazonaws.com",
-            "portal.sso.*.amazonaws.com",
-            "device.sso.*.amazonaws.com",
-            "*.awsapps.com",
-            "*.signin.aws"
-        ]
+        vec!["**.amazonaws.com", "**.api.aws", "*.awsapps.com", "*.signin.aws"]
     );
+    assert_eq!(m.sandbox, Some(lid_aws_harness::SandboxKind::Aws));
+    assert_eq!(m.operations.len(), 1);
+    let op = &m.operations[0];
+    assert_eq!(op.name, "eks-token");
+    assert!(op.sandbox);
+    let names: Vec<&str> = op.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["cluster", "region"]);
+    for f in &op.fields {
+        regex::Regex::new(f.pattern.as_deref().unwrap()).unwrap();
+    }
     assert!(!m.on_response);
     assert_eq!(
         m.headers,
@@ -406,7 +407,9 @@ fn apply_with_keys_matches_aws_sigv4() {
         let req = Request {
             method: method.to_string(),
             url: url.to_string(),
-            body_sha256: Some(hash.clone()),
+            headers: vec![],
+            scope: None,
+            payload: PayloadHash::Sha256(hash.clone()),
         };
         let (r, trace) = harness().apply(NOW, &req, &keys_stored()).unwrap();
         let headers = sorted(r.unwrap_or_else(|e| panic!("{url}: {e}")));
@@ -427,7 +430,9 @@ fn apply_with_a_session_matches_aws_sigv4() {
         let req = Request {
             method: method.to_string(),
             url: url.to_string(),
-            body_sha256: Some(hash.clone()),
+            headers: vec![],
+            scope: None,
+            payload: PayloadHash::Sha256(hash.clone()),
         };
         let (r, _) = harness().apply(NOW, &req, &role_stored(NOW + 3000)).unwrap();
         let headers = sorted(r.unwrap());
@@ -448,76 +453,73 @@ fn apply_with_a_session_matches_aws_sigv4() {
 #[test]
 fn apply_refuses_what_it_should_not_sign() {
     let empty = sha256_hex(b"");
-    let cases: &[(&str, Option<&str>, Stored, &str)] = &[
+    let cases: &[(&str, &str, Stored, &str)] = &[
         (
-            "https://s3.us-east-1.amazonaws.com/bucket",
-            Some(&empty),
+            "https://evil.example/model/x/invoke",
+            &empty,
             keys_stored(),
-            "Bedrock only",
-        ),
-        (
-            "https://sts.us-east-1.amazonaws.com/",
-            Some(&empty),
-            keys_stored(),
-            "Bedrock only",
+            "AWS API hosts only",
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com.evil.example/model/x/invoke",
-            Some(&empty),
+            &empty,
             keys_stored(),
-            "Bedrock only",
+            "AWS API hosts only",
         ),
+        ("https://amazonaws.com/", &empty, keys_stored(), "AWS API hosts only"),
+        ("https://api.aws/", &empty, keys_stored(), "AWS API hosts only"),
+        (
+            "https://sts.us-east-1.amazonaws.com.api.aws.evil.example/",
+            &empty,
+            keys_stored(),
+            "AWS API hosts only",
+        ),
+        // No scope from the client: only Bedrock's can be derived.
         (
             "https://bedrock-runtime.evil.amazonaws.com/model/x/invoke",
-            Some(&empty),
+            &empty,
             keys_stored(),
-            "Bedrock only",
+            "no signing scope",
         ),
         (
-            "https://bedrock-runtime.amazonaws.com/model/x/invoke",
-            Some(&empty),
+            "https://sts.us-east-1.amazonaws.com/",
+            &empty,
             keys_stored(),
-            "Bedrock only",
+            "no signing scope",
         ),
         (
             "http://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
-            Some(&empty),
+            &empty,
             keys_stored(),
             "https",
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com:8443/model/x/invoke",
-            Some(&empty),
+            &empty,
             keys_stored(),
             "443",
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/../invoke",
-            Some(&empty),
+            &empty,
             keys_stored(),
             "normalized",
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
-            None,
+            "ABC",
             keys_stored(),
             "hash",
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
-            Some("ABC"),
-            keys_stored(),
-            "hash",
-        ),
-        (
-            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
-            Some(&empty),
+            &empty,
             role_stored(NOW - 1),
             "expired",
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
-            Some(&empty),
+            &empty,
             Stored {
                 state: vec![],
                 ..role_stored(NOW + 100)
@@ -526,7 +528,7 @@ fn apply_refuses_what_it_should_not_sign() {
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
-            Some(&empty),
+            &empty,
             Stored {
                 state: b"{not json".to_vec(),
                 ..role_stored(NOW + 100)
@@ -535,7 +537,7 @@ fn apply_refuses_what_it_should_not_sign() {
         ),
         (
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke",
-            Some(&empty),
+            &empty,
             Stored {
                 secrets: vec![],
                 ..keys_stored()
@@ -547,7 +549,9 @@ fn apply_refuses_what_it_should_not_sign() {
         let req = Request {
             method: "POST".into(),
             url: url.to_string(),
-            body_sha256: hash.map(str::to_string),
+            headers: vec![],
+            scope: None,
+            payload: PayloadHash::Sha256(hash.to_string()),
         };
         let (r, _) = harness().apply(NOW, &req, stored).unwrap();
         let e = r.expect_err(url);
@@ -557,39 +561,11 @@ fn apply_refuses_what_it_should_not_sign() {
     let req = Request {
         method: "post".into(),
         url: BEDROCK_REQUESTS[0].1.into(),
-        body_sha256: Some(empty.clone()),
+        headers: vec![],
+        scope: None,
+        payload: PayloadHash::Sha256(empty.clone()),
     };
     assert!(harness().apply(NOW, &req, &keys_stored()).unwrap().0.is_err());
-
-    // Only what Lid calls (amendment 2.2): control-plane writes and other paths are refused.
-    let rt = "https://bedrock-runtime.us-east-1.amazonaws.com";
-    let cp = "https://bedrock.us-east-1.amazonaws.com";
-    for (method, url) in [
-        ("PUT", format!("{cp}/logging/modelinvocations")),
-        ("POST", format!("{cp}/provisioned-model-throughput")),
-        ("DELETE", format!("{cp}/guardrails/abc")),
-        ("POST", format!("{cp}/foundation-models")),
-        ("GET", format!("{cp}/foundation-models/anthropic.x")),
-        ("GET", format!("{cp}/custom-models")),
-        ("GET", format!("{rt}/model/x/invoke")),
-        ("PUT", format!("{rt}/model/x/invoke")),
-        ("POST", format!("{rt}/model/x/invoke?x=1")),
-        ("POST", format!("{rt}/model/x/apply-guardrail")),
-        ("POST", format!("{rt}/model/a/b/invoke")),
-        ("POST", format!("{rt}/guardrail/g/version/1/apply")),
-        ("POST", format!("{rt}/async-invoke")),
-    ] {
-        let req = Request {
-            method: method.to_string(),
-            url: url.clone(),
-            body_sha256: Some(empty.clone()),
-        };
-        let (r, _) = harness().apply(NOW, &req, &keys_stored()).unwrap();
-        assert!(
-            r.as_ref().is_err_and(|e| e.contains("model calls and model lists")),
-            "{method} {url}: {r:?}"
-        );
-    }
 }
 
 #[test]
@@ -1197,7 +1173,9 @@ fn sso_sign_in_by_device_code() {
             &Request {
                 method: "GET".into(),
                 url: BEDROCK_REQUESTS[4].1.into(),
-                body_sha256: Some(sha256_hex(b"")),
+                headers: vec![],
+                scope: None,
+                payload: PayloadHash::Sha256(sha256_hex(b"")),
             },
             &s,
         )
@@ -1420,7 +1398,9 @@ fn awsapps_hosts_are_never_signed_or_injected() {
         let req = Request {
             method: "POST".into(),
             url: url.into(),
-            body_sha256: Some(sha256_hex(b"{}")),
+            headers: vec![],
+            scope: None,
+            payload: PayloadHash::Sha256(sha256_hex(b"{}")),
         };
         let (r, trace) = harness().apply(NOW, &req, &sso_stored(NOW + 3600, NOW + 3600)).unwrap();
         assert!(r.is_err(), "{url}: nothing may be signed or injected for it: {r:?}");
@@ -1677,7 +1657,7 @@ fn the_component_imports_only_the_host_interface() {
         .collect();
     assert_eq!(
         imports,
-        ["lid:credential-type/host@0.1.0", "lid:credential-type/types@0.1.0"]
+        ["lid:credential-type/host@0.3.0", "lid:credential-type/types@0.3.0"]
     );
     let n = harness().needs();
     assert!(n.instances <= 8 && n.memories == 1, "{n:?}");
@@ -1697,4 +1677,663 @@ fn sso_invalid_input_names_the_input_without_echoing_it() {
     assert_eq!(e.kind, ErrorKind::Refused);
     assert!(e.message.contains("did not accept the start URL"), "{}", e.message);
     assert!(!e.message.contains("1234567890"), "{}", e.message);
+}
+
+// ---- apply: any AWS service, S3's canonicalization, headers, scopes, payload literals ----
+
+/// What `aws-sigv4` sets on a request with these headers, with S3's settings (the path as sent,
+/// encoded once, nothing normalized) or the default ones, and this payload.
+fn reference_headers(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    payload: &PayloadHash,
+    creds: (&str, &str, Option<&str>),
+    (region, service): (&str, &str),
+) -> Vec<(String, String)> {
+    use aws_sigv4::http_request::{
+        PercentEncodingMode, SignableBody, SignableRequest, SigningSettings, UriPathNormalizationMode, sign,
+    };
+    use aws_sigv4::sign::v4;
+    let (ak, sk, token) = creds;
+    let identity = aws_credential_types::Credentials::new(ak, sk, token.map(str::to_string), None, "test").into();
+    let mut settings = SigningSettings::default();
+    if service == "s3" {
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+    }
+    let params = v4::SigningParams::builder()
+        .identity(&identity)
+        .region(region)
+        .name(service)
+        .time(UNIX_EPOCH + Duration::from_secs(NOW))
+        .settings(settings)
+        .build()
+        .unwrap()
+        .into();
+    let body = match payload {
+        PayloadHash::Sha256(h) => SignableBody::Precomputed(h.clone()),
+        PayloadHash::Literal(l) if l == "UNSIGNED-PAYLOAD" => SignableBody::UnsignedPayload,
+        PayloadHash::Literal(_) => SignableBody::StreamingUnsignedPayloadTrailer,
+    };
+    let req = SignableRequest::new(method, url, headers.iter().copied(), body).unwrap();
+    let (instructions, _) = sign(req, &params).unwrap().into_parts();
+    let mut out: Vec<(String, String)> = instructions
+        .headers()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+fn scoped(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    payload: PayloadHash,
+    region: &str,
+    service: &str,
+) -> Request {
+    Request {
+        method: method.into(),
+        url: url.into(),
+        headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        scope: Some(lid_aws_harness::SigningScope {
+            region: region.into(),
+            service: service.into(),
+        }),
+        payload,
+    }
+}
+
+fn sign_ok(req: &Request, stored: &Stored) -> Vec<(String, String)> {
+    let (r, trace) = harness().apply(NOW, req, stored).unwrap();
+    assert!(trace.requests.is_empty());
+    sorted(r.unwrap_or_else(|e| panic!("{}: {e}", req.url)))
+}
+
+/// S3: the path as sent (one encoding, no normalization: `//`, dot segments, spaces, unicode and
+/// reserved characters kept as the client encoded them), unsigned payload literals, the
+/// `x-amz-content-sha256` and other headers: the same signature as the SDK's own signer.
+#[test]
+fn s3_apply_matches_aws_sigv4() {
+    let unsigned = PayloadHash::Literal("UNSIGNED-PAYLOAD".into());
+    let trailer = PayloadHash::Literal("STREAMING-UNSIGNED-PAYLOAD-TRAILER".into());
+    let body_hash = PayloadHash::Sha256(sha256_hex(b"hello"));
+    let empty = PayloadHash::Sha256(sha256_hex(b""));
+    let cases: Vec<(&str, String, PayloadHash)> = vec![
+        ("GET", "https://bkt.s3.us-east-1.amazonaws.com/".into(), empty.clone()),
+        (
+            "GET",
+            "https://bkt.s3.us-east-1.amazonaws.com/a//b".into(),
+            empty.clone(),
+        ),
+        ("GET", "https://bkt.s3.us-east-1.amazonaws.com//".into(), empty.clone()),
+        (
+            "GET",
+            "https://bkt.s3.us-east-1.amazonaws.com/a/./b/../c".into(),
+            empty.clone(),
+        ),
+        (
+            "GET",
+            "https://bkt.s3.us-east-1.amazonaws.com/a/b/..".into(),
+            empty.clone(),
+        ),
+        (
+            "PUT",
+            "https://bkt.s3.us-east-1.amazonaws.com/my%20file%20(1).txt".into(),
+            unsigned.clone(),
+        ),
+        (
+            "PUT",
+            "https://bkt.s3.us-east-1.amazonaws.com/%E1%88%B4%E2%82%AC/caf%C3%A9.txt".into(),
+            trailer.clone(),
+        ),
+        (
+            "PUT",
+            "https://bkt.s3.us-east-1.amazonaws.com/a%2Bb%3Dc%26d%25e".into(),
+            body_hash.clone(),
+        ),
+        (
+            "PUT",
+            "https://bkt.s3.us-east-1.amazonaws.com/dir/".into(),
+            unsigned.clone(),
+        ),
+        (
+            "GET",
+            "https://bkt.s3.us-east-1.amazonaws.com/?list-type=2&prefix=a%2F%20b&delimiter=%2F&max-keys=1000".into(),
+            empty.clone(),
+        ),
+        // Path style, another region, a bucket name with dots.
+        (
+            "GET",
+            "https://s3.eu-west-1.amazonaws.com/bkt//k%20k".into(),
+            empty.clone(),
+        ),
+        (
+            "HEAD",
+            "https://my.dotted.bucket.s3.eu-west-1.amazonaws.com/x//y".into(),
+            empty.clone(),
+        ),
+        (
+            "DELETE",
+            "https://bkt.s3.us-east-1.amazonaws.com/k?versionId=abc%3D".into(),
+            empty.clone(),
+        ),
+    ];
+    for (method, url, payload) in cases {
+        let region = if url.contains("eu-west-1") {
+            "eu-west-1"
+        } else {
+            "us-east-1"
+        };
+        let hash = match &payload {
+            PayloadHash::Sha256(h) | PayloadHash::Literal(h) => h.clone(),
+        };
+        let headers = [
+            ("content-type", "text/plain"),
+            ("x-amz-content-sha256", hash.as_str()),
+            ("x-amz-meta-note", "  a   b  "),
+        ];
+        let req = scoped(method, &url, &headers, payload.clone(), region, "s3");
+        let want = reference_headers(method, &url, &headers, &payload, (AK, SK, None), (region, "s3"));
+        assert_eq!(sign_ok(&req, &keys_stored()), want, "{method} {url}");
+        // With a session.
+        let want = reference_headers(
+            method,
+            &url,
+            &headers,
+            &payload,
+            (TMP_AK, TMP_SK, Some(TMP_TOKEN)),
+            (region, "s3"),
+        );
+        assert_eq!(
+            sign_ok(&req, &role_stored(NOW + 3000)),
+            want,
+            "{method} {url} (session)"
+        );
+    }
+}
+
+/// The same URLs are not signed for another service: the path must already be normalized.
+#[test]
+fn non_s3_services_refuse_a_path_they_would_have_to_normalize() {
+    let empty = PayloadHash::Sha256(sha256_hex(b""));
+    for url in [
+        "https://bkt.dynamodb.us-east-1.amazonaws.com/a//b",
+        "https://x.execute-api.us-east-1.amazonaws.com/a/./b",
+        "https://x.execute-api.us-east-1.amazonaws.com/a/../b",
+    ] {
+        let req = scoped("GET", url, &[], empty.clone(), "us-east-1", "execute-api");
+        let (r, _) = harness().apply(NOW, &req, &keys_stored()).unwrap();
+        assert!(r.is_err_and(|e| e.contains("normalized")), "{url}");
+    }
+}
+
+#[test]
+fn other_services_and_hosts_match_aws_sigv4() {
+    let json = PayloadHash::Sha256(sha256_hex(br#"{"TableName":"t"}"#));
+    let empty = PayloadHash::Sha256(sha256_hex(b""));
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, &str, Vec<(&str, &str)>, PayloadHash, &str, &str)> = vec![
+        (
+            "POST",
+            "https://dynamodb.us-east-1.amazonaws.com/",
+            vec![
+                ("content-type", "application/x-amz-json-1.0"),
+                ("x-amz-target", "DynamoDB_20120810.DescribeTable"),
+            ],
+            json.clone(),
+            "us-east-1",
+            "dynamodb",
+        ),
+        (
+            "GET",
+            "https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15",
+            vec![("accept", "application/xml")],
+            empty.clone(),
+            "us-east-1",
+            "sts",
+        ),
+        (
+            "GET",
+            "https://abc123.execute-api.eu-central-1.amazonaws.com/prod/items/a%20b",
+            vec![("x-api-key", "k")],
+            empty.clone(),
+            "eu-central-1",
+            "execute-api",
+        ),
+        // `.api.aws` hosts (the managed AWS MCP Server) and a service named by the client.
+        (
+            "POST",
+            "https://aws-mcp.us-east-1.api.aws/mcp",
+            vec![
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            json.clone(),
+            "us-east-1",
+            "aws-mcp",
+        ),
+        // Bedrock with the client's scope, as the sandbox's SDKs send it.
+        (
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.nova-pro-v1%3A0/converse",
+            vec![("content-type", "application/json")],
+            json.clone(),
+            "us-east-1",
+            "bedrock",
+        ),
+        (
+            "GET",
+            "https://ec2.us-west-2.amazonaws.com/?Action=DescribeRegions&Version=2016-11-15",
+            vec![],
+            empty.clone(),
+            "us-west-2",
+            "ec2",
+        ),
+    ];
+    for (method, url, headers, payload, region, service) in cases {
+        let req = scoped(method, url, &headers, payload.clone(), region, service);
+        let want = reference_headers(method, url, &headers, &payload, (AK, SK, None), (region, service));
+        assert_eq!(sign_ok(&req, &keys_stored()), want, "{url}");
+        let want = reference_headers(
+            method,
+            url,
+            &headers,
+            &payload,
+            (TMP_AK, TMP_SK, Some(TMP_TOKEN)),
+            (region, service),
+        );
+        assert_eq!(sign_ok(&req, &role_stored(NOW + 3000)), want, "{url} (session)");
+    }
+}
+
+/// `host`, if given, may only be the URL's own; the signature's own headers are refused; and what
+/// would be signed unchecked is refused: a payload that disagrees with `x-amz-content-sha256`, a
+/// literal that is not an unsigned one, upper-case or repeated header names, a malformed scope.
+#[test]
+fn apply_checks_headers_scope_and_payload() {
+    let empty = PayloadHash::Sha256(sha256_hex(b""));
+    let url = "https://bkt.s3.us-east-1.amazonaws.com/k";
+    let host = "bkt.s3.us-east-1.amazonaws.com";
+    // `host` equal to the URL's is accepted and signs the same as without it.
+    let plain = scoped("GET", url, &[], empty.clone(), "us-east-1", "s3");
+    let with_host = scoped("GET", url, &[("host", host)], empty.clone(), "us-east-1", "s3");
+    assert_eq!(sign_ok(&plain, &keys_stored()), sign_ok(&with_host, &keys_stored()));
+
+    let many: Vec<(String, String)> = (0..65).map(|i| (format!("x-h{i}"), "v".into())).collect();
+    let big = vec![("x-big".to_string(), "v".repeat(16 * 1024))];
+    let cases: Vec<(Request, &str)> = vec![
+        (
+            scoped(
+                "GET",
+                url,
+                &[("host", "evil.example")],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "host header",
+        ),
+        (
+            scoped("GET", url, &[("authorization", "x")], empty.clone(), "us-east-1", "s3"),
+            "signature sets",
+        ),
+        (
+            scoped("GET", url, &[("x-amz-date", "x")], empty.clone(), "us-east-1", "s3"),
+            "signature sets",
+        ),
+        (
+            scoped(
+                "GET",
+                url,
+                &[("x-amz-security-token", "x")],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "signature sets",
+        ),
+        (
+            scoped(
+                "PUT",
+                url,
+                &[("x-amz-content-sha256", "UNSIGNED-PAYLOAD")],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "differs",
+        ),
+        (
+            scoped(
+                "PUT",
+                url,
+                &[],
+                PayloadHash::Literal("STREAMING-AWS4-HMAC-SHA256-PAYLOAD".into()),
+                "us-east-1",
+                "s3",
+            ),
+            "literal",
+        ),
+        (
+            scoped(
+                "PUT",
+                url,
+                &[],
+                PayloadHash::Literal("anything".into()),
+                "us-east-1",
+                "s3",
+            ),
+            "literal",
+        ),
+        (
+            scoped("PUT", url, &[], PayloadHash::Sha256("ABC".into()), "us-east-1", "s3"),
+            "hash",
+        ),
+        (
+            scoped("GET", url, &[("Content-Type", "x")], empty.clone(), "us-east-1", "s3"),
+            "lower-case",
+        ),
+        (
+            scoped(
+                "GET",
+                url,
+                &[("x-a", "1"), ("x-a", "2")],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "twice",
+        ),
+        (
+            scoped("GET", url, &[("x-a", "1\r\nx-b: 2")], empty.clone(), "us-east-1", "s3"),
+            "line break",
+        ),
+        (scoped("GET", url, &[], empty.clone(), "US-EAST-1", "s3"), "scope"),
+        (scoped("GET", url, &[], empty.clone(), "us-east-1", "s3/x"), "scope"),
+        (scoped("GET", url, &[], empty.clone(), "", "s3"), "scope"),
+        (scoped("GET", url, &[], empty.clone(), "us-east-1", ""), "scope"),
+        (
+            scoped(
+                "GET",
+                "https://bkt.s3.us-east-1.amazonaws.com/k%zz",
+                &[],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "escape",
+        ),
+        (
+            scoped(
+                "GET",
+                "https://bkt.s3.us-east-1.amazonaws.com/k#frag",
+                &[],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "fragment",
+        ),
+        (
+            scoped(
+                "GET",
+                "https://bkt.s3.us-east-1.amazonaws.com/a b",
+                &[],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "percent-encoded",
+        ),
+        (
+            scoped(
+                "GET",
+                "https://bkt.s3.us-east-1.amazonaws.com/k?a=b+c",
+                &[],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "percent-encoded",
+        ),
+        (
+            scoped(
+                "GET",
+                "https://u@bkt.s3.us-east-1.amazonaws.com/k",
+                &[],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "user info",
+        ),
+        (
+            scoped(
+                "GET",
+                "https://bkt.s3.us-east-1.amazonaws.com:444/k",
+                &[],
+                empty.clone(),
+                "us-east-1",
+                "s3",
+            ),
+            "443",
+        ),
+        (
+            Request {
+                headers: many,
+                ..scoped("GET", url, &[], empty.clone(), "us-east-1", "s3")
+            },
+            "too many",
+        ),
+        (
+            Request {
+                headers: big,
+                ..scoped("GET", url, &[], empty.clone(), "us-east-1", "s3")
+            },
+            "too many",
+        ),
+    ];
+    for (req, want) in cases {
+        let (r, _) = harness().apply(NOW, &req, &keys_stored()).unwrap();
+        let e = r.expect_err(&format!("{} {:?}", req.url, req.headers.first()));
+        assert!(e.contains(want), "{}: {e}", req.url);
+        assert_clean(&e);
+    }
+    // The sign-in hosts and look-alikes are not AWS API hosts.
+    for url in [
+        "https://d-1234567890.awsapps.com/start",
+        "https://us-east-1.signin.aws/x",
+        "https://s3.amazonaws.com.evil.example/",
+        "https://amazonaws.com/",
+        "https://xamazonaws.com/",
+        "https://s3.us-east-1.amazonaws.com.cn/",
+    ] {
+        let req = scoped("GET", url, &[], empty.clone(), "us-east-1", "s3");
+        let (r, _) = harness().apply(NOW, &req, &keys_stored()).unwrap();
+        assert!(r.is_err_and(|e| e.contains("AWS API hosts")), "{url}");
+    }
+    // An expired session signs nothing, whatever the service.
+    let req = scoped("GET", url, &[], empty, "us-east-1", "s3");
+    let (r, _) = harness().apply(NOW, &req, &role_stored(NOW - 1)).unwrap();
+    assert!(r.is_err_and(|e| e.contains("expired")));
+}
+
+// ---- operations: eks-token ----
+
+fn b64url_decode(s: &str) -> String {
+    assert!(
+        !s.contains('=') && !s.contains('+') && !s.contains('/'),
+        "not URL-safe unpadded: {s}"
+    );
+    let mut bits = 0u32;
+    let mut n = 0;
+    let mut out = Vec::new();
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("bad base64url"),
+        } as u32;
+        bits = bits << 6 | v;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+            bits &= (1 << n) - 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn op(now: u64, stored: &Stored, name: &str, input: &[(&str, &str)]) -> Result<lid_aws_harness::OpResult, StepError> {
+    let (r, trace) = harness().operation(no_net(), now, stored, name, &v(input)).unwrap();
+    assert!(trace.requests.is_empty(), "eks-token needs no network");
+    assert_trace_clean(&trace);
+    r
+}
+
+fn stored_with(access_key_id: &str, secret_access_key: &str) -> Stored {
+    Stored {
+        secrets: v(&[("secret_access_key", secret_access_key)]),
+        fields: v(&[("mode", "keys"), ("access_key_id", access_key_id), ("partition", "aws")]),
+        state: br#"{"v":1}"#.to_vec(),
+        expires_at: None,
+    }
+}
+
+/// Tokens made by the AWS CLI itself (`aws eks get-token`, v2, 2026-12-09, with these example
+/// keys and the clock at the time in the token) are reproduced byte for byte.
+#[test]
+fn eks_token_matches_the_aws_clis() {
+    let cli_key = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+    // `aws eks get-token --cluster-name my-cluster_1 --region eu-west-1`
+    let want = "k8s-aws-v1.aHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vP0FjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUmWC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBSU9TRk9ETk43RVhBTVBMRSUyRjIwMjYxMjA5JTJGZXUtd2VzdC0xJTJGc3RzJTJGYXdzNF9yZXF1ZXN0JlgtQW16LURhdGU9MjAyNjEyMDlUMTcwMTQ0WiZYLUFtei1FeHBpcmVzPTYwJlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCUzQngtazhzLWF3cy1pZCZYLUFtei1TaWduYXR1cmU9OWY0YjE1YTQ1MzhjMTk3ZWQ1MWJhOGUxZWNhYTMzOGMyMjdiODY4YTI5NjQ3ZjJkZDY4M2FjYzVhZGJmMWQ4Mg";
+    let t0 = 1796835704;
+    let r = op(
+        t0,
+        &stored_with("AKIAIOSFODNN7EXAMPLE", cli_key),
+        "eks-token",
+        &[("cluster", "my-cluster_1"), ("region", "eu-west-1")],
+    )
+    .unwrap();
+    assert_eq!(r.values, v(&[("token", want)]));
+    assert_eq!(r.expires_at, Some(t0 + 14 * 60));
+    // The URL inside is what the CLI signed.
+    let url = b64url_decode(want.strip_prefix("k8s-aws-v1.").unwrap());
+    assert!(url.starts_with("https://sts.eu-west-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15&"));
+    assert!(url.contains("X-Amz-Expires=60&X-Amz-SignedHeaders=host%3Bx-k8s-aws-id&X-Amz-Signature="));
+
+    // `AWS_SESSION_TOKEN=IQoJb3JpZ2luX2VjEXAMPLE/abc+def==` (temporary keys), cluster prod, us-east-1.
+    let want = "k8s-aws-v1.aHR0cHM6Ly9zdHMudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20vP0FjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUmWC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BU0lBRVhBTVBMRSUyRjIwMjYxMjA5JTJGdXMtZWFzdC0xJTJGc3RzJTJGYXdzNF9yZXF1ZXN0JlgtQW16LURhdGU9MjAyNjEyMDlUMTY0OTU5WiZYLUFtei1FeHBpcmVzPTYwJlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCUzQngtazhzLWF3cy1pZCZYLUFtei1TZWN1cml0eS1Ub2tlbj1JUW9KYjNKcFoybHVYMlZqRVhBTVBMRSUyRmFiYyUyQmRlZiUzRCUzRCZYLUFtei1TaWduYXR1cmU9YThhMDkzZTcxZTgwNjc1NTM1MmFjM2FmOTc2YjRmYmIxMmQ3ZTc5ZWI1NDhiNTEzMGVlZjExZGM3NTA0ZWIxOA";
+    let t1 = 1_796_834_999;
+    let mut session = role_stored(t1 + 3000);
+    // A role credential's session is what signs: set the example session in its state.
+    session.state = State {
+        v: 1,
+        session: Some(Session {
+            access_key_id: "ASIAEXAMPLE".into(),
+            secret_access_key: cli_key.into(),
+            session_token: "IQoJb3JpZ2luX2VjEXAMPLE/abc+def==".into(),
+            expires_at: t1 + 3000,
+        }),
+        sso: None,
+    }
+    .encode()
+    .unwrap();
+    let r = op(
+        t1,
+        &session,
+        "eks-token",
+        &[("cluster", "prod"), ("region", "us-east-1")],
+    )
+    .unwrap();
+    assert_eq!(r.values, v(&[("token", want)]));
+    assert_eq!(r.expires_at, Some(t1 + 14 * 60));
+}
+
+#[test]
+fn eks_token_is_capped_by_the_session_and_needs_a_live_one() {
+    let input = [("cluster", "c1"), ("region", "us-east-1")];
+    let r = op(NOW, &role_stored(NOW + 100), "eks-token", &input).unwrap();
+    assert_eq!(r.expires_at, Some(NOW + 100));
+    let r = op(NOW, &role_stored(NOW + 5000), "eks-token", &input).unwrap();
+    assert_eq!(r.expires_at, Some(NOW + 840));
+    let e = op(NOW, &role_stored(NOW - 1), "eks-token", &input).unwrap_err();
+    assert!(e.message.contains("expired"), "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::Refused);
+    assert_clean(&e.message);
+}
+
+#[test]
+fn eks_token_refuses_what_it_should_not_sign() {
+    let keys = keys_stored();
+    let long = "a".repeat(101);
+    let bad: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("eks-token", vec![]),
+        ("eks-token", vec![("cluster", "c")]),
+        (
+            "eks-token",
+            vec![("cluster", "c"), ("region", "us-east-1"), ("role_arn", "x")],
+        ),
+        (
+            "eks-token",
+            vec![("cluster", "c"), ("cluster", "d"), ("region", "us-east-1")],
+        ),
+        ("eks-token", vec![("cluster", ""), ("region", "us-east-1")]),
+        ("eks-token", vec![("cluster", "-c"), ("region", "us-east-1")]),
+        ("eks-token", vec![("cluster", "c/d"), ("region", "us-east-1")]),
+        ("eks-token", vec![("cluster", "c d"), ("region", "us-east-1")]),
+        ("eks-token", vec![("cluster", "c\nd"), ("region", "us-east-1")]),
+        ("eks-token", vec![("cluster", "c.d"), ("region", "us-east-1")]),
+        ("eks-token", vec![("cluster", &long), ("region", "us-east-1")]),
+        ("eks-token", vec![("cluster", "c"), ("region", "evil.example")]),
+        (
+            "eks-token",
+            vec![("cluster", "c"), ("region", "us-east-1.evil.example/")],
+        ),
+        ("eks-token", vec![("cluster", "c"), ("region", "US-EAST-1")]),
+        ("eks-token", vec![("cluster", "c"), ("region", "")]),
+        ("eks-token", vec![("region", "us-east-1"), ("cluster", "c"), ("x", "y")]),
+    ];
+    for (name, input) in bad {
+        let r = op(NOW, &keys, name, &input);
+        assert!(r.is_err(), "{input:?}");
+        assert_clean(&r.unwrap_err().message);
+    }
+    // Only the metadata's names reach the type: the host refuses any other.
+    for name in ["", "EKS-TOKEN", "eks-token ", "get-caller-identity", "assume-role"] {
+        let input = v(&[("cluster", "c"), ("region", "us-east-1")]);
+        assert!(
+            harness().operation(no_net(), NOW, &keys, name, &input).is_err(),
+            "{name}"
+        );
+    }
+    // The token holds nothing secret: the secret key is not in it.
+    let r = op(NOW, &keys, "eks-token", &[("cluster", "c"), ("region", "us-east-1")]).unwrap();
+    let token = &r.values[0].1;
+    let url = b64url_decode(token.strip_prefix("k8s-aws-v1.").unwrap());
+    assert!(!token.contains(SK) && !url.contains(SK));
+    assert!(url.contains(&format!("X-Amz-Credential={AK}%2F")));
+    // Longer than the host allows a sandbox result to live: it never exceeds an hour.
+    assert!(r.expires_at.unwrap() <= NOW + 3600);
+}
+
+#[test]
+fn eks_token_signs_for_an_sso_session_too() {
+    let r = op(
+        NOW,
+        &sso_stored(NOW + 3000, NOW + 3000),
+        "eks-token",
+        &[("cluster", "c"), ("region", "eu-west-1")],
+    )
+    .unwrap();
+    let url = b64url_decode(r.values[0].1.strip_prefix("k8s-aws-v1.").unwrap());
+    assert!(url.contains("X-Amz-Security-Token="), "{url}");
+    assert_eq!(r.expires_at, Some(NOW + 840));
 }

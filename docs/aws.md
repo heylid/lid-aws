@@ -1,26 +1,25 @@
 # The `aws` credential type
 
-What the type does at each call of `lid:credential-type@0.1.0` (`wit/`). The contract is
-heylid/lid-system-docs#96 (§5 for this type, §1 for the threat model). Times are seconds since
+What the type does at each call of `lid:credential-type@0.3.0` (`wit/0.3.0/`). The contracts are
+heylid/lid-system-docs#96 (§5 for this type, §1 for the threat model) and #117 (§1 and §4.1:
+signing for sandboxes, `operation`). Times are seconds since
 the epoch, from the host's `now()`.
 
 ## Metadata
 
-- Slug `aws`; host patterns (contract amendment 3.1; `*` is exactly one DNS label)
-  `bedrock-runtime.*.amazonaws.com`, `bedrock.*.amazonaws.com`, `sts.*.amazonaws.com`,
-  `oidc.*.amazonaws.com`, `portal.sso.*.amazonaws.com`, `device.sso.*.amazonaws.com`: the host
-  lets the credential and the type's requests reach only these (not S3 buckets, API Gateway or
-  `ec2-…` names, which customers control); headers `authorization`, `x-amz-date`,
-  `x-amz-security-token`, `x-amz-content-sha256` (declared; the last is never set today);
-  `*.awsapps.com` and `*.signin.aws`, which are there for one reason: the IAM Identity Center
-  sign-in link (today `https://<sso_region>.signin.aws/platform/authorize?request_uri=...`; the
-  SDK docs show `https://<alias>.awsapps.com/start/#/device?user_code=...`; amendment 5.3) must match a host
-  pattern to be shown. The type never calls such a host (`net::send` refuses it before the
-  host is asked), never signs for it (`apply` refuses every host that is not a Bedrock one) and
-  never injects anything for it. The pattern does widen the host's match for `http-request` and
-  for the forward to every awsapps.com alias (anyone can register one) and every `signin.aws` name; the type uses neither
-  for it, and the forward carries no header for it because `apply` refuses;
+- Slug `aws`; `sandbox: aws` (the type can be bound in a sandbox, through the egress proxy's AWS
+  adapter); host patterns `**.amazonaws.com` and `**.api.aws` (`**.` is one or more labels:
+  every AWS API host; the type's `http-request` may reach them, though it calls only STS, OIDC
+  and the IAM Identity Center portal), and `*.awsapps.com` and `*.signin.aws`, which are there
+  for one reason: the IAM Identity Center sign-in link (today
+  `https://<sso_region>.signin.aws/platform/authorize?request_uri=...`; the SDK docs show
+  `https://<alias>.awsapps.com/start/#/device?user_code=...`; amendment 5.3) must match a host
+  pattern to be shown. The type never calls such a host (`net::send` refuses it before the host
+  is asked), never signs for it (`apply` refuses every host that is not under `amazonaws.com` or
+  `api.aws`) and never injects anything for it; headers `authorization`, `x-amz-date`,
+  `x-amz-security-token`, `x-amz-content-sha256` (declared; the last is never set);
   `body-hash: true`; delivery `proxy`; `on-response: false` (the host never calls it).
+- Operations: `eks-token` (`sandbox: true`), below.
 - Commands: `connect` (new credential) and `sign_in_again` (existing: runs `connect` again from
   the stored settings, for a credential in `needs_reauth`).
 - Fields, each with a pattern the host checks and the same check in the type:
@@ -107,24 +106,49 @@ endpoint, whose session tokens are valid in every region, opt-in ones included (
 
 ## `apply`
 
-- The URL must be `https://`, port 443 or none, no user info or fragment, a lower-case host, a
-  path with no dot segments, `//`, raw spaces or non-ASCII, a query without `+` or a malformed
-  escape. The host must be `bedrock-runtime.<region>.amazonaws.com` or
-  `bedrock.<region>.amazonaws.com` (service `bedrock`), else "this credential signs requests to
-  Bedrock only".
-- Only what Lid calls (contract amendment 2.2), else "this credential signs only Bedrock's model
-  calls and model lists": on `bedrock-runtime`, `POST /model/<id>/invoke`,
-  `invoke-with-response-stream`, `converse` or `converse-stream`, with no query and the model id
-  one path segment (an inference-profile ARN's `/` is sent as `%2F`); on `bedrock`,
-  `GET /foundation-models` or `GET /inference-profiles` (any query). Control-plane calls
-  (logging configuration, provisioned throughput, guardrails, custom models…) are refused.
-- The body hash must be 64 lower-case hex.
+Signs a request on any host under `amazonaws.com` or `api.aws`, for Lid (Bedrock, through the
+forward) and for the sandbox (any service, through the egress proxy). Nothing is checked about
+what the request does: Lid's forward and the proxy decide what may be signed (the proxy refuses
+`AssumeRole` and the like); the IAM permissions of the credential decide the rest.
+
+- The request: `method`, `url`, `headers` (lower-case names and the outgoing values: what the
+  client signs; at most 64, 16 KiB), `scope` (the client's own region and service) and
+  `payload` (`sha256(64 lower-case hex)`, or the literal `UNSIGNED-PAYLOAD` or
+  `STREAMING-UNSIGNED-PAYLOAD-TRAILER`; any other literal, such as the chunk-signed
+  `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, is refused).
+- Without a `scope` only Bedrock's can be derived from the host (`bedrock-runtime.<region>…` and
+  `bedrock.<region>…`, service `bedrock`), as Lid's own calls come; any other host without one
+  is refused ("no signing scope"). A scope's region and service are lower-case letters, digits
+  and `-`.
+- The URL must be `https://`, port 443 or none, no user info or fragment, a lower-case host, no
+  raw spaces or non-ASCII (the client sends them percent-encoded), a query without `+` or a
+  malformed escape. Outside S3 the path must also have no dot segments and no `//`: it is
+  refused, not normalized.
+- **S3** (`scope.service == s3`): the canonical URI is the path **as sent**, encoded once, with
+  nothing normalized: `//`, dot segments, `%20`, percent-encoded unicode and reserved characters
+  are signed exactly as the client wrote them. Every other service: the path double-encoded
+  (`%3A` is signed as `%253A`).
+- Headers: each is signed with its value (whitespace trimmed and collapsed). `host`, if given,
+  must be the URL's own (the signer adds it). `authorization`, `x-amz-date` and
+  `x-amz-security-token` are refused (the caller strips them: the signature sets them);
+  `x-amz-content-sha256` must equal the payload. A name that is not lower-case, a repeated one
+  or a value with a line break is refused.
 - Keys: `keys` signs with the stored keys; `role` and `sso` with the session, refused when there
   is none or it has expired.
-- SigV4: signed headers `host`, `x-amz-date` and, with a session, `x-amz-security-token`; the
-  path as sent, double-encoded (`%3A` is signed as `%253A`, as AWS expects of every service but
-  S3); the query decoded and re-encoded, sorted. Returns `authorization`, `x-amz-date` and, with
-  a session, `x-amz-security-token`.
+- SigV4: signed headers `host`, `x-amz-date`, `x-amz-security-token` (with a session) and the
+  given ones; the query decoded, re-encoded and sorted. Returns `authorization`, `x-amz-date`
+  and, with a session, `x-amz-security-token`.
+
+## `operation`
+
+Only `eks-token`, with input exactly `cluster` (an EKS cluster name, 1 to 100 of `A-Za-z0-9_-`,
+starting with a letter or digit) and `region`. No network. It returns the bearer token `aws eks
+get-token` makes: `k8s-aws-v1.` and the unpadded URL-safe base64 of a query-signed `GET
+https://sts.<region>.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15` with `host` and
+`x-k8s-aws-id: <cluster>` signed and `X-Amz-Expires=60` (the AWS CLI's own output, byte for
+byte, is a test vector). It is the one result that leaves Lid: `expires-at` is 14 minutes
+ahead, or the session's end when that is sooner (the host also requires at most an hour). An
+unknown name is `unknown operation`.
 
 ## `on-response`
 

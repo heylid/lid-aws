@@ -1,8 +1,10 @@
-//! AWS Signature Version 4, in headers. Signs `host`, `x-amz-date`, `x-amz-security-token`
-//! (with a session) and any extra headers given; the path is signed as sent, double-encoded (every
-//! service but S3); the query is decoded and re-encoded the canonical way. A URL this module can't
-//! sign without guessing (dot segments, `//`, raw non-ASCII, `+` or a malformed `%` in the query,
-//! a port other than 443, user info, a fragment) is refused.
+//! AWS Signature Version 4, in headers (and, for the EKS token, in the query). Signs `host`,
+//! `x-amz-date`, `x-amz-security-token` (with a session) and any extra headers given. The path is
+//! signed as sent: double-encoded for every service but S3, and as is (one encoding, no
+//! normalization: `//` and dot segments kept) for S3 ([`PathMode::Verbatim`]). The query is
+//! decoded and re-encoded the canonical way. A URL this module can't sign without guessing (dot
+//! segments or `//` outside S3, raw non-ASCII, `+` or a malformed `%` in the query, a port other
+//! than 443, user info, a fragment) is refused.
 
 use crate::util::{amz_datetime, hex, hmac_sha256, percent_decode, sha256_hex, uri_encode};
 
@@ -24,6 +26,26 @@ pub struct Url {
 }
 
 pub const MAX_URL: usize = 8192;
+
+/// How the path is canonicalized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathMode {
+    /// Every service but S3: the path is double-encoded, and must already be normalized (no `//`,
+    /// no `.` or `..` segment): a path that is not is refused, not normalized.
+    Strict,
+    /// S3: the path as sent, encoded once, nothing normalized.
+    Verbatim,
+}
+
+impl PathMode {
+    pub fn of_service(service: &str) -> PathMode {
+        if service == "s3" {
+            PathMode::Verbatim
+        } else {
+            PathMode::Strict
+        }
+    }
+}
 
 fn host_ok(h: &str) -> bool {
     !h.is_empty()
@@ -65,7 +87,7 @@ fn pchar(b: u8) -> bool {
         )
 }
 
-pub fn parse_url(url: &str) -> Result<Url, &'static str> {
+pub fn parse_url(url: &str, mode: PathMode) -> Result<Url, &'static str> {
     if url.len() > MAX_URL {
         return Err("the URL is too long");
     }
@@ -94,7 +116,7 @@ pub fn parse_url(url: &str) -> Result<Url, &'static str> {
     if !path.bytes().all(pchar) || !query.bytes().all(|b| pchar(b) && b != b'+' || b == b'?') {
         return Err("the URL has characters that must be percent-encoded");
     }
-    if path.contains("//") || path.split('/').any(|s| s == "." || s == "..") {
+    if mode == PathMode::Strict && (path.contains("//") || path.split('/').any(|s| s == "." || s == "..")) {
         return Err("the URL's path is not normalized");
     }
     if percent_decode(path).is_none() {
@@ -108,7 +130,7 @@ pub fn parse_url(url: &str) -> Result<Url, &'static str> {
     })
 }
 
-fn canonical_query(query: &str) -> Result<String, &'static str> {
+pub fn canonical_query(query: &str) -> Result<String, &'static str> {
     if query.is_empty() {
         return Ok(String::new());
     }
@@ -130,6 +152,14 @@ fn canonical_query(query: &str) -> Result<String, &'static str> {
         .join("&"))
 }
 
+/// The canonical URI: the path double-encoded, or, for S3, as sent.
+fn canonical_path(path: &str, mode: PathMode) -> String {
+    match mode {
+        PathMode::Strict => uri_encode(path.as_bytes(), true),
+        PathMode::Verbatim => path.to_string(),
+    }
+}
+
 fn trim_all(v: &str) -> String {
     v.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -137,14 +167,38 @@ fn trim_all(v: &str) -> String {
 pub struct Request<'a> {
     pub method: &'a str,
     pub url: &'a Url,
-    /// Lower-case hex SHA-256 of the body.
-    pub payload_sha256: &'a str,
+    /// How the path is canonicalized (`PathMode::of_service` for a client's own scope).
+    pub path: PathMode,
+    /// The payload hash as signed: lower-case hex SHA-256 of the body, or `UNSIGNED-PAYLOAD` or
+    /// `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+    pub payload: &'a str,
     pub region: &'a str,
     pub service: &'a str,
     /// Seconds since the epoch.
     pub time: u64,
     /// Other headers to sign: lower-case names.
     pub extra_headers: &'a [(&'a str, &'a str)],
+}
+
+pub const PAYLOAD_LITERALS: &[&str] = &["UNSIGNED-PAYLOAD", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"];
+
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A signing scope's region or service: lower-case letters, digits and `-`.
+pub fn scope_word_ok(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The signing key for a date (`YYYYMMDD`), region and service.
+fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] {
+    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
 }
 
 #[derive(Debug)]
@@ -159,13 +213,11 @@ pub fn sign(req: &Request<'_>, creds: &Credentials) -> Result<Signed, &'static s
     if req.method.is_empty() || req.method.len() > 16 || !req.method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err("the method is not an upper-case word");
     }
-    if req.payload_sha256.len() != 64
-        || !req
-            .payload_sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err("the body hash is not lower-case hex SHA-256");
+    if !is_sha256_hex(req.payload) && !PAYLOAD_LITERALS.contains(&req.payload) {
+        return Err("the payload hash is not lower-case hex SHA-256 or an unsigned literal");
+    }
+    if !scope_word_ok(req.region, 32) || !scope_word_ok(req.service, 64) {
+        return Err("the signing scope is malformed");
     }
     let amz_date = amz_datetime(req.time);
     let date = &amz_date[..8];
@@ -194,21 +246,18 @@ pub fn sign(req: &Request<'_>, creds: &Credentials) -> Result<Signed, &'static s
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         req.method,
-        uri_encode(req.url.path.as_bytes(), true),
+        canonical_path(&req.url.path, req.path),
         canonical_query(&req.url.query)?,
         canonical_headers,
         signed_headers,
-        req.payload_sha256
+        req.payload
     );
     let scope = format!("{date}/{}/{}/aws4_request", req.region, req.service);
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
-    let k_date = hmac_sha256(format!("AWS4{}", creds.secret_access_key).as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(&k_date, req.region.as_bytes());
-    let k_service = hmac_sha256(&k_region, req.service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let k_signing = signing_key(&creds.secret_access_key, date, req.region, req.service);
     let signature = hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
     Ok(Signed {
         authorization: format!(
@@ -221,17 +270,93 @@ pub fn sign(req: &Request<'_>, creds: &Credentials) -> Result<Signed, &'static s
     })
 }
 
+/// A query-signed (presigned) `GET /` with the given query, `host` and one more header signed,
+/// no body: the EKS token's `GetCallerIdentity` (contract §4.1). Returns the whole URL.
+pub struct Presign<'a> {
+    pub host: &'a str,
+    /// The query before the `X-Amz-*` parameters, e.g. `Action=GetCallerIdentity&Version=2011-06-15`.
+    pub query: &'a str,
+    /// One more header to sign besides `host`, if any (lower-case name).
+    pub header: Option<(&'a str, &'a str)>,
+    pub region: &'a str,
+    pub service: &'a str,
+    pub time: u64,
+    pub expires: u32,
+}
+
+pub fn presign_get(p: &Presign<'_>, creds: &Credentials) -> Result<String, &'static str> {
+    if !host_ok(p.host) || !scope_word_ok(p.region, 32) || !scope_word_ok(p.service, 64) {
+        return Err("the presigned request's host or scope is malformed");
+    }
+    if let Some((hname, _)) = p.header
+        && (hname == "host"
+            || !hname
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    {
+        return Err("a header name is not lower-case");
+    }
+    let amz_date = amz_datetime(p.time);
+    let date = &amz_date[..8];
+    let scope = format!("{date}/{}/{}/aws4_request", p.region, p.service);
+    let signed_headers = match p.header {
+        Some((hname, _)) => format!("host;{hname}"),
+        None => "host".to_string(),
+    };
+    let mut query = p.query.to_string();
+    let mut add = |k: &str, v: &str| {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str(&format!(
+            "{}={}",
+            uri_encode(k.as_bytes(), false),
+            uri_encode(v.as_bytes(), false)
+        ));
+    };
+    add("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+    add("X-Amz-Credential", &format!("{}/{scope}", creds.access_key_id));
+    add("X-Amz-Date", &amz_date);
+    add("X-Amz-Expires", &p.expires.to_string());
+    add("X-Amz-SignedHeaders", &signed_headers);
+    if let Some(t) = &creds.session_token {
+        add("X-Amz-Security-Token", t);
+    }
+    // The URL keeps this order (the AWS CLI's); the canonical request sorts.
+    let canonical_query = canonical_query(&query)?;
+    let extra = p
+        .header
+        .map(|(n, v)| format!("{n}:{}\n", trim_all(v)))
+        .unwrap_or_default();
+    let canonical_request = format!(
+        "GET\n/\n{canonical_query}\nhost:{}\n{extra}\n{signed_headers}\n{}",
+        p.host,
+        sha256_hex(b"")
+    );
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_signing = signing_key(&creds.secret_access_key, date, p.region, p.service);
+    let signature = hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    Ok(format!("https://{}/?{query}&X-Amz-Signature={signature}", p.host))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn urls() {
-        let u = parse_url("https://bedrock-runtime.us-east-1.amazonaws.com/model/a.b-v1%3A0/invoke").unwrap();
+        let u = parse_url(
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/a.b-v1%3A0/invoke",
+            PathMode::Strict,
+        )
+        .unwrap();
         assert_eq!(u.host, "bedrock-runtime.us-east-1.amazonaws.com");
         assert_eq!(u.path, "/model/a.b-v1%3A0/invoke");
         assert_eq!(u.query, "");
-        let u = parse_url("https://h.amazonaws.com:443?a=b").unwrap();
+        let u = parse_url("https://h.amazonaws.com:443?a=b", PathMode::Strict).unwrap();
         assert_eq!((u.path.as_str(), u.query.as_str()), ("/", "a=b"));
         for bad in [
             "http://h.amazonaws.com/",
@@ -252,9 +377,19 @@ mod tests {
             "https:///a",
             "https://-a.amazonaws.com/",
         ] {
-            assert!(parse_url(bad).is_err(), "{bad}");
+            assert!(parse_url(bad, PathMode::Strict).is_err(), "{bad}");
         }
-        assert!(parse_url(&format!("https://h.amazonaws.com/{}", "a".repeat(MAX_URL))).is_err());
+        assert!(
+            parse_url(
+                &format!("https://h.amazonaws.com/{}", "a".repeat(MAX_URL)),
+                PathMode::Strict
+            )
+            .is_err()
+        );
+        // S3 keeps the path as sent.
+        let u = parse_url("https://b.s3.amazonaws.com//a/./b/../c%20d", PathMode::Verbatim).unwrap();
+        assert_eq!(u.path, "//a/./b/../c%20d");
+        assert!(parse_url("https://b.s3.amazonaws.com/a b", PathMode::Verbatim).is_err());
     }
 
     #[test]

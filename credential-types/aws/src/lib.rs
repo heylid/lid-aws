@@ -1,6 +1,7 @@
-//! The `aws` credential type (lid:credential-type@0.1.0; contract §5 of
-//! heylid/lid-system-docs#96): signs requests to Amazon Bedrock with SigV4, from access keys, a
-//! role assumed with STS, or an IAM Identity Center (SSO) sign-in.
+//! The `aws` credential type (lid:credential-type@0.3.0; contract §5 of
+//! heylid/lid-system-docs#96 and §4.1 of #117): signs requests to AWS (Bedrock from Lid; any
+//! AWS service for the agent's sandbox, through the egress proxy) with SigV4, from access keys, a
+//! role assumed with STS, or an IAM Identity Center (SSO) sign-in, and mints the EKS token.
 //!
 //! The logic is written against [`net::Host`]; the component's exports (wasm32 only) pass the
 //! WIT imports in. Nothing here trusts its input: every field is checked again (§1.6), every
@@ -8,7 +9,7 @@
 
 #[allow(dead_code, clippy::all, unsafe_op_in_unsafe_fn)]
 mod bindings {
-    wit_bindgen::generate!({ path: "../../wit", world: "credential-type" });
+    wit_bindgen::generate!({ path: "../../wit/0.3.0", world: "credential-type" });
 }
 
 pub mod fields;
@@ -25,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 pub use bindings::lid::credential_type::types::ErrorKind;
 pub use bindings::lid::credential_type::types::{
-    AppliesTo, CommandDef, Delivery, DeviceCode, Field, FieldKind, OnResponseResult, Refreshed, Request, ResponseMeta,
-    Step, StepError, Stored, TypeMetadata,
+    AppliesTo, CommandDef, Delivery, DeviceCode, Field, FieldKind, OnResponseResult, OpResult, OperationSpec,
+    PayloadHash, Refreshed, Request, ResponseMeta, SandboxKind, Step, StepError, Stored, TypeMetadata,
 };
 use fields::{Config, SsoConfig};
 use net::{Fail, Host};
@@ -36,13 +37,13 @@ use state::{Session, State};
 
 pub const SLUG: &str = "aws";
 /// The hosts the type's credentials may reach (contract amendment 3.1): `*` is one DNS label.
+///
+/// `**.` is one or more labels (WIT 0.3.0): `apply` signs for any AWS API host (the sandbox's
+/// requests, contract §4.1); `http-request` may reach them too, though the type only calls STS,
+/// OIDC and the SSO portal.
 pub const HOST_PATTERNS: &[&str] = &[
-    "bedrock-runtime.*.amazonaws.com",
-    "bedrock.*.amazonaws.com",
-    "sts.*.amazonaws.com",
-    "oidc.*.amazonaws.com",
-    "portal.sso.*.amazonaws.com",
-    "device.sso.*.amazonaws.com",
+    "**.amazonaws.com",
+    "**.api.aws",
     // Only so the sign-in link may be shown (amendment 5.3; `*.signin.aws` is what Identity Center answers
     // today, `*.awsapps.com` what AWS's SDK docs show). The type never calls, signs or injects
     // for such a host (`net::send` and `bedrock_target` refuse it), though the host's allow-list
@@ -61,13 +62,17 @@ pub const HEADERS: &[&str] = &[
 pub const RENEW_BEFORE: u64 = 600;
 /// The most a continuation may hold (WIT: 16 KiB).
 pub const MAX_CONTINUATION: usize = 16 * 1024;
-const BEDROCK_ONLY: &str = "this credential signs requests to Bedrock only";
+/// The longest an `eks-token` lives (the token's own validity at EKS is 15 minutes).
+pub const EKS_TOKEN_SECONDS: u64 = 14 * 60;
+/// `apply`: the most headers and header bytes (WIT: 64, 16 KiB).
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub fn metadata() -> TypeMetadata {
     TypeMetadata {
         slug: SLUG.into(),
         name: "AWS".into(),
-        description: "Signs requests to Amazon Bedrock with AWS Signature Version 4: from access keys, a role Lid assumes, or an IAM Identity Center sign-in.".into(),
+        description: "Signs requests from Lid and from the agent's sandbox with AWS Signature Version 4: from access keys, a role Lid assumes, or an IAM Identity Center sign-in. The credential never enters a sandbox.".into(),
         fields: fields::metadata_fields(),
         commands: vec![
             CommandDef { name: "connect".into(), label: "Connect".into(), applies_to: AppliesTo::New },
@@ -78,8 +83,38 @@ pub fn metadata() -> TypeMetadata {
         body_hash: true,
         delivery: Delivery::Proxy,
         on_response: false,
+        operations: vec![OperationSpec {
+            name: EKS_TOKEN.into(),
+            fields: vec![
+                Field {
+                    name: "cluster".into(),
+                    label: "EKS cluster name".into(),
+                    kind: FieldKind::String,
+                    required: true,
+                    max_length: 100,
+                    pattern: Some(CLUSTER_PATTERN.into()),
+                    options: vec![],
+                    shown_when: None,
+                },
+                Field {
+                    name: "region".into(),
+                    label: "The cluster's region".into(),
+                    kind: FieldKind::String,
+                    required: true,
+                    max_length: 32,
+                    pattern: Some(fields::REGION_PATTERN.into()),
+                    options: vec![],
+                    shown_when: None,
+                },
+            ],
+            sandbox: true,
+        }],
+        sandbox: Some(SandboxKind::Aws),
     }
 }
+
+pub const EKS_TOKEN: &str = "eks-token";
+pub const CLUSTER_PATTERN: &str = r"^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$";
 
 fn redactor(cfg: Option<&Config>, state: Option<&State>) -> Redactor {
     let mut r = Redactor::default();
@@ -492,71 +527,105 @@ fn refresh_sso<H: Host>(h: &mut H, red: &Redactor, sso: &SsoConfig, st: State) -
 
 // ---- apply ----
 
-/// The signing service and region for a Bedrock host; any other host is refused.
-pub fn bedrock_target(host: &str) -> Result<(&'static str, String), String> {
-    let rest = host.strip_suffix(".amazonaws.com").ok_or(BEDROCK_ONLY)?;
+/// An AWS API host: one or more labels under `amazonaws.com` or `api.aws` (the type's `**.`
+/// patterns). The sign-in hosts (`*.awsapps.com`, `*.signin.aws`) are never signed for.
+pub fn is_aws_host(host: &str) -> bool {
+    [".amazonaws.com", ".api.aws"]
+        .iter()
+        .any(|s| host.strip_suffix(s).is_some_and(|rest| !rest.is_empty()))
+}
+
+/// The signing service and region of a Bedrock host, for a request that comes without a scope
+/// (Lid's own calls through the forward).
+pub fn bedrock_target(host: &str) -> Option<(&'static str, String)> {
+    let rest = host.strip_suffix(".amazonaws.com")?;
     let region = rest
         .strip_prefix("bedrock-runtime.")
-        .or_else(|| rest.strip_prefix("bedrock."))
-        .ok_or(BEDROCK_ONLY)?;
-    if !fields::is_region(region) {
-        return Err(BEDROCK_ONLY.into());
-    }
-    Ok(("bedrock", region.to_string()))
+        .or_else(|| rest.strip_prefix("bedrock."))?;
+    fields::is_region(region).then(|| ("bedrock", region.to_string()))
 }
 
-const NOT_A_LID_CALL: &str = "this credential signs only Bedrock's model calls and model lists";
-
-/// Only what Lid calls (contract amendment 2.2): `POST /model/<id>/(invoke|
-/// invoke-with-response-stream|converse|converse-stream)` with no query on `bedrock-runtime`, and
-/// `GET /foundation-models` and `GET /inference-profiles` on `bedrock`. The model id is one path
-/// segment (an ARN's `/` is sent as `%2F`).
-pub fn bedrock_call_allowed(url: &sigv4::Url, method: &str) -> Result<(), String> {
-    let ok = if url.host.starts_with("bedrock-runtime.") {
-        let parts: Vec<&str> = url.path.split('/').collect();
-        method == "POST"
-            && url.query.is_empty()
-            && parts.len() == 4
-            && parts[0].is_empty()
-            && parts[1] == "model"
-            && !parts[2].is_empty()
-            && matches!(
-                parts[3],
-                "invoke" | "invoke-with-response-stream" | "converse" | "converse-stream"
-            )
-    } else {
-        method == "GET" && matches!(url.path.as_str(), "/foundation-models" | "/inference-profiles")
-    };
-    if ok { Ok(()) } else { Err(NOT_A_LID_CALL.into()) }
-}
-
-pub fn apply<H: Host>(h: &mut H, req: &Request, current: &Stored) -> Result<Vec<(String, String)>, String> {
-    let url = sigv4::parse_url(&req.url).map_err(String::from)?;
-    let (service, region) = bedrock_target(&url.host)?;
-    bedrock_call_allowed(&url, &req.method)?;
-    let hash = req.body_sha256.as_deref().ok_or("the request's body hash is missing")?;
+/// The keys to sign with, and when they stop working (a session's expiry).
+fn signing_credentials<H: Host>(h: &H, current: &Stored) -> Result<(Credentials, Option<u64>), String> {
     let cfg = Config::from_stored(&current.fields, &current.secrets)
         .map_err(|e| format!("the stored credential is invalid ({e})"))?;
     let st = State::decode(&current.state).map_err(String::from)?;
-    let creds = match &cfg {
-        Config::Keys { .. } => base_creds(&cfg).expect("keys"),
+    match &cfg {
+        Config::Keys { .. } => Ok((base_creds(&cfg).expect("keys"), None)),
         Config::Role { .. } | Config::Sso(_) => {
             let s = st.session.as_ref().ok_or("the credential has no AWS session yet")?;
             if s.expires_at <= h.now() {
                 return Err("the credential's AWS session has expired".into());
             }
-            session_creds(s)
+            Ok((session_creds(s), Some(s.expires_at)))
         }
+    }
+}
+
+/// Signs any request on `**.amazonaws.com` and `**.api.aws` (contract §4.1): the headers given
+/// (lower-case names, the outgoing values), the scope the client chose (Bedrock's, when there is
+/// none), and the payload hash or unsigned literal. S3 is canonicalized as S3 (one encoding, no
+/// normalization); everything else double-encoded. Returns `authorization`, `x-amz-date` and,
+/// for temporary keys, `x-amz-security-token`. The caller (lid-credentials) strips the client's
+/// own versions of those before; one given here is refused.
+pub fn apply<H: Host>(h: &mut H, req: &Request, current: &Stored) -> Result<Vec<(String, String)>, String> {
+    // The most permissive parse first, for the host (and so the scope); the strict one follows
+    // for every service but S3.
+    let first = sigv4::parse_url(&req.url, sigv4::PathMode::Verbatim).map_err(String::from)?;
+    if !is_aws_host(&first.host) {
+        return Err("this credential signs requests to AWS API hosts only".into());
+    }
+    let (service, region) = match &req.scope {
+        Some(s) => (s.service.clone(), s.region.clone()),
+        None => bedrock_target(&first.host)
+            .map(|(s, r)| (s.to_string(), r))
+            .ok_or("the request has no signing scope")?,
     };
+    if !sigv4::scope_word_ok(&region, 32) || !sigv4::scope_word_ok(&service, 64) {
+        return Err("the signing scope is malformed".into());
+    }
+    let url = sigv4::parse_url(&req.url, sigv4::PathMode::of_service(&service)).map_err(String::from)?;
+    let payload: &str = match &req.payload {
+        PayloadHash::Sha256(s) if sigv4::is_sha256_hex(s) => s,
+        PayloadHash::Sha256(_) => return Err("the body hash is not lower-case hex SHA-256".into()),
+        PayloadHash::Literal(l) if sigv4::PAYLOAD_LITERALS.contains(&l.as_str()) => l,
+        PayloadHash::Literal(_) => return Err("the payload literal is not one that may be signed".into()),
+    };
+    if req.headers.len() > MAX_HEADERS
+        || req.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_HEADER_BYTES
+    {
+        return Err("too many headers to sign".into());
+    }
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    for (name, value) in &req.headers {
+        if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err("a header value has a line break".into());
+        }
+        match name.as_str() {
+            // The signer adds `host` itself, from the URL: the one given must agree with it.
+            "host" if *value == url.host => continue,
+            "host" => return Err("the host header differs from the URL's host".into()),
+            "authorization" | "x-amz-date" | "x-amz-security-token" => {
+                return Err("a header the signature sets is given".into());
+            }
+            "x-amz-content-sha256" if value != payload => {
+                return Err("x-amz-content-sha256 differs from the payload hash".into());
+            }
+            _ => {}
+        }
+        extra.push((name, value));
+    }
+    let (creds, _) = signing_credentials(h, current)?;
     let signed = sigv4::sign(
         &sigv4::Request {
             method: &req.method,
             url: &url,
-            payload_sha256: hash,
+            path: sigv4::PathMode::of_service(&service),
+            payload,
             region: &region,
-            service,
+            service: &service,
             time: h.now(),
-            extra_headers: &[],
+            extra_headers: &extra,
         },
         &creds,
     )?;
@@ -568,6 +637,95 @@ pub fn apply<H: Host>(h: &mut H, req: &Request, current: &Stored) -> Result<Vec<
         headers.push(("x-amz-security-token".to_string(), t));
     }
     Ok(headers)
+}
+
+// ---- operations ----
+
+fn op_refused(message: impl Into<String>) -> StepError {
+    StepError {
+        kind: ErrorKind::Refused,
+        message: message.into(),
+    }
+}
+
+/// A named action with the real credential (#117 contract §1.3). Only `eks-token` today.
+pub fn operation<H: Host>(
+    h: &mut H,
+    current: &Stored,
+    name: &str,
+    input: &[(String, String)],
+) -> Result<OpResult, StepError> {
+    match name {
+        EKS_TOKEN => eks_token(h, current, input),
+        _ => Err(op_refused("unknown operation")),
+    }
+}
+
+/// The input of an operation: exactly the named fields, each once, in the order of `names`.
+fn exact_input<'a>(input: &'a [(String, String)], names: &[&str]) -> Result<Vec<&'a str>, StepError> {
+    let bad = || op_refused(format!("the input is exactly {}", names.join(", ")));
+    if input.len() != names.len() {
+        return Err(bad());
+    }
+    names
+        .iter()
+        .map(|n| {
+            let mut found = input.iter().filter(|(k, _)| k == n);
+            match (found.next(), found.next()) {
+                (Some((_, v)), None) => Ok(v.as_str()),
+                _ => Err(bad()),
+            }
+        })
+        .collect()
+}
+
+fn is_cluster_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=100).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+/// The EKS bearer token (`aws eks get-token`'s): a query-signed
+/// `GET https://sts.<region>.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15` with
+/// `x-k8s-aws-id: <cluster>` signed and `X-Amz-Expires=60`, as `k8s-aws-v1.` and the URL in
+/// unpadded URL-safe base64. No network. It is handed out for 14 minutes, or until the
+/// credential's session ends if that is sooner (the host caps a sandbox operation at an hour).
+fn eks_token<H: Host>(h: &mut H, current: &Stored, input: &[(String, String)]) -> Result<OpResult, StepError> {
+    let v = exact_input(input, &["cluster", "region"])?;
+    let (cluster, region) = (v[0], v[1]);
+    if !is_cluster_name(cluster) {
+        return Err(op_refused(
+            "cluster: must be 1 to 100 letters, digits, - and _, starting with a letter or digit",
+        ));
+    }
+    if !fields::is_region(region) {
+        return Err(op_refused("region: must be an AWS region"));
+    }
+    let (creds, session_end) = signing_credentials(h, current).map_err(op_refused)?;
+    let now = h.now();
+    let host = format!("sts.{region}.amazonaws.com");
+    let url = sigv4::presign_get(
+        &sigv4::Presign {
+            host: &host,
+            query: "Action=GetCallerIdentity&Version=2011-06-15",
+            header: Some(("x-k8s-aws-id", cluster)),
+            region,
+            service: "sts",
+            time: now,
+            expires: 60,
+        },
+        &creds,
+    )
+    .map_err(op_refused)?;
+    let expires_at = (now + EKS_TOKEN_SECONDS).min(session_end.unwrap_or(u64::MAX));
+    Ok(OpResult {
+        values: vec![(
+            "token".into(),
+            format!("k8s-aws-v1.{}", util::base64url_nopad(url.as_bytes())),
+        )],
+        expires_at: Some(expires_at),
+    })
 }
 
 pub fn on_response(_meta: &ResponseMeta) -> OnResponseResult {
@@ -624,6 +782,9 @@ mod component {
         }
         fn apply(req: Request, current: Stored) -> Result<Vec<(String, String)>, String> {
             super::apply(&mut Wasm, &req, &current)
+        }
+        fn operation(current: Stored, name: String, input: Vec<(String, String)>) -> Result<OpResult, StepError> {
+            super::operation(&mut Wasm, &current, &name, &input)
         }
         fn on_response(meta: ResponseMeta) -> OnResponseResult {
             super::on_response(&meta)

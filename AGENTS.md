@@ -11,12 +11,14 @@ binds it.
 
 - `lid-extension.yaml`: the manifest (`credential_types`; the format is lid-system-docs
   `docs/extensions.md`).
-- `credential-types/aws/src/`: `lib.rs` (metadata, commands, refresh, apply, the component's
-  exports), `fields.rs` (fields, patterns and the same checks by hand), `sigv4.rs` (the signer
+- `credential-types/aws/src/`: `lib.rs` (metadata, commands, refresh, apply, `operation` (`eks-token`), the
+  component's exports), `fields.rs` (fields, patterns and the same checks by hand), `sigv4.rs` (the signer
   and URL parsing), `sts.rs`, `sso.rs` (IAM Identity Center), `state.rs` (the opaque state),
   `redact.rs`, `xml.rs`, `net.rs` (the `Host` trait the logic is written against), `util.rs`.
   `tests/`: AWS's SigV4 vectors.
-- `wit/`: vendored from lid-credentials; never edit here (see `wit/README.md`).
+- `wit/0.3.0/`: vendored from lid-credentials; never edit here (see `wit/README.md`).
+- `integrations/aws.yaml`, `files/`, `scripts/ecr-docker.sh`: the `aws` integration (format in
+  lid-system-docs `docs/extensions.md`; `scripts/validate.py` checks it against `schemas/`).
 - `harness/`: wasmtime with typehost's linker and limits, a fake network (`src/lib.rs`), and the
   tests that cross the boundary (`tests/aws.rs`, `tests/boundary.rs`). Keep its limits equal to
   typehost's (contract §1.1–§1.3, §1.5, §2) when either changes.
@@ -32,7 +34,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -p lid-aws-type --locked -- -D warnings
 scripts/repro.sh                                      # two builds compared
-scripts/check-wit.sh <branch>                         # wit/ vs lid-credentials'
+scripts/check-wit.sh <branch>                         # wit/0.3.0 vs lid-credentials'
 ```
 
 On the shared laptop, run cargo through `lid-cargo` (`CARGO_CMD=lid-cargo scripts/test.sh`).
@@ -47,8 +49,10 @@ On the shared laptop, run cargo through `lid-cargo` (`CARGO_CMD=lid-cargo script
 - **Imports:** the component may import only `lid:credential-type/host` (and `/types`). No
   WASI: don't switch the build to `wasm32-wasip2`, and don't add a dependency that needs an OS
   (randomness, clocks, files); a harness test checks the imports.
-- **Only what Lid calls:** `apply` signs Bedrock's model calls and model lists only
-  (`bedrock_call_allowed`); widening it is a contract change.
+- **What `apply` signs:** any request on `**.amazonaws.com` and `**.api.aws` (epic #117 §4.1); what
+  may be sent is decided by lid-credentials (the forward's Bedrock check, the proxy's refusals).
+  It never signs for `*.awsapps.com` or `*.signin.aws`. Outside S3 a path it would have to
+  normalize is refused. The only value that leaves Lid is `eks-token`'s, at most 14 minutes.
 - **Signing:** compared with `aws-sigv4` in the harness tests; a change to what is signed needs
   a case there.
 - **Stored data is a contract:** field names, modes, `state`'s JSON (`v: 1`) and the
