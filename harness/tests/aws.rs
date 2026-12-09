@@ -195,7 +195,8 @@ fn metadata_is_the_contracts() {
             "oidc.*.amazonaws.com",
             "portal.sso.*.amazonaws.com",
             "device.sso.*.amazonaws.com",
-            "*.awsapps.com"
+            "*.awsapps.com",
+            "*.signin.aws"
         ]
     );
     assert!(!m.on_response);
@@ -1309,6 +1310,13 @@ fn sso_verification_url_must_be_aws() {
         // another awsapps.com host than the start URL's
         "https://d-9999999999.awsapps.com/start/#/device",
         "https://awsapps.com/start/#/device",
+        // signin.aws: only the credential's own region
+        "https://us-east-1.signin.aws/platform/authorize?request_uri=x",
+        "https://signin.aws/platform/authorize",
+        "https://evil.signin.aws.evil.example/platform/authorize",
+        "https://eu-west-1.signin.aws:8443/platform/authorize",
+        "https://a.eu-west-1.signin.aws/platform/authorize",
+        "http://eu-west-1.signin.aws/platform/authorize",
         "https://d-1234567890.awsapps.com.evil.example/start/#/device",
         "https://d-1234567890.awsapps.com:8443/start/#/device",
         "https://user@d-1234567890.awsapps.com/start/#/device",
@@ -1350,7 +1358,19 @@ fn sso_start_accepts_the_real_identity_center_answer() {
     const LONG_DEVICE: &str =
         "yJraWQiOiJrZXktMTU2Njk2ODA4OCIsImFsZyI6IkhTMzIn0.EXAMPLE_DEVICE-CODE~with+chars/and=more";
     const USER: &str = "makdfsk83yJraWQiOiJrZXktMTU2Njk2sImFsZyI6IkhTMzIn0EXAMPLEUSERCODE";
+    // What IAM Identity Center answers today (planner's probe, amendment 5 item 7): both links
+    // equal, on `<sso_region>.signin.aws`, percent-encoded query, no fragment, user code
+    // AAAA-AAAA, a device code of 86 characters of [A-Za-z0-9_-].
+    let request_uri = "A".repeat(330);
+    let device86 = "d".repeat(43) + &"_-".repeat(21) + "x";
+    assert_eq!(device86.len(), 86);
+    let link = format!(
+        "https://eu-west-1.signin.aws/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3A{request_uri}&identitystore_id=d-1234567890"
+    );
     let answers = [
+        format!(
+            r#"{{"deviceCode":"{device86}","userCode":"ABCD-EFGH","verificationUri":"{link}","verificationUriComplete":"{link}","expiresIn":600,"interval":1}}"#
+        ),
         // verificationUriComplete on the start URL's host, with a fragment.
         format!(
             r#"{{"deviceCode":"{LONG_DEVICE}","userCode":"{USER}","verificationUri":"https://d-1234567890.awsapps.com/start/#/device","verificationUriComplete":"https://d-1234567890.awsapps.com/start/#/device?user_code={USER}","expiresIn":600,"interval":1}}"#
@@ -1376,6 +1396,7 @@ fn sso_start_accepts_the_real_identity_center_answer() {
         let (step, t) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
         let Step::DeviceCode(d) = step else { panic!("{step:?}") };
         assert!(d.verification_url.starts_with("https://"), "{}", d.verification_url);
+        assert!(!d.user_code.is_empty());
         assert!(d.continuation.len() <= 16 * 1024);
         assert_trace_clean(&t);
     }
@@ -1388,10 +1409,13 @@ fn sso_start_accepts_the_real_identity_center_answer() {
 fn awsapps_hosts_are_never_signed_or_injected() {
     let (meta, _) = harness().metadata().unwrap();
     assert!(meta.host_patterns.iter().any(|p| p == "*.awsapps.com"));
+    assert!(meta.host_patterns.iter().any(|p| p == "*.signin.aws"));
     for url in [
         "https://d-1234567890.awsapps.com/start/",
         "https://d-1234567890.awsapps.com/model/anthropic.claude-3/invoke",
         "https://bedrock-runtime.awsapps.com/model/x/invoke",
+        "https://eu-west-1.signin.aws/platform/authorize?request_uri=x",
+        "https://bedrock-runtime.eu-west-1.signin.aws/model/x/invoke",
     ] {
         let req = Request {
             method: "POST".into(),

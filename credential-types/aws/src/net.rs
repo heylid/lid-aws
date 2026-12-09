@@ -58,7 +58,7 @@ pub const MAX_RESPONSE: usize = 64 * 1024;
 
 /// Sends a request; a host error, a redirect (never followed) or an oversized answer is `Other`.
 pub fn send<H: Host>(h: &mut H, red: &Redactor, what: &str, req: HttpReq) -> Result<HttpResp, Fail> {
-    // `*.awsapps.com` is a host pattern only so the sign-in link may be shown (amendment 5.3):
+    // `*.awsapps.com` and `*.signin.aws` are host patterns only so the sign-in link may be shown (amendment 5.3):
     // the type never calls such a host, whatever the host would allow.
     if is_awsapps(&req.url) {
         return Err(Fail::Other(format!(
@@ -82,7 +82,7 @@ pub fn send<H: Host>(h: &mut H, red: &Redactor, what: &str, req: HttpReq) -> Res
     }
 }
 
-/// Whether a URL's host is on `awsapps.com` (or unparsable as `https://<host>/...`).
+/// Whether a URL's host is on `awsapps.com` or `signin.aws`, the sign-in link's hosts (or unparsable as `https://<host>/...`).
 pub fn is_awsapps(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return true;
@@ -95,7 +95,9 @@ pub fn is_awsapps(url: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    host == "awsapps.com" || host.ends_with(".awsapps.com")
+    ["awsapps.com", "signin.aws"]
+        .iter()
+        .any(|d| host == *d || host.strip_suffix(d).is_some_and(|h| h.ends_with('.')))
 }
 
 /// Retrying may help: throttled or a server error.
@@ -129,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn the_type_never_calls_an_awsapps_host() {
+    fn the_type_never_calls_a_sign_in_link_host() {
         let red = Redactor::default();
         for url in [
             "https://d-1234567890.awsapps.com/start/",
@@ -138,6 +140,9 @@ mod tests {
             "https://d-1234567890.awsapps.com:443/x",
             "https://user@d-1234567890.awsapps.com/x",
             "https://awsapps.com/",
+            "https://us-east-1.signin.aws/platform/authorize?request_uri=x",
+            "https://US-EAST-1.SIGNIN.AWS./x",
+            "https://signin.aws/",
             "http://x.example/",
         ] {
             let mut h = Fake(vec![]);

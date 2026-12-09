@@ -43,10 +43,12 @@ pub const HOST_PATTERNS: &[&str] = &[
     "oidc.*.amazonaws.com",
     "portal.sso.*.amazonaws.com",
     "device.sso.*.amazonaws.com",
-    // Only so the sign-in link may be shown (amendment 5.3). The type never calls, signs or injects
+    // Only so the sign-in link may be shown (amendment 5.3; `*.signin.aws` is what Identity Center answers
+    // today, `*.awsapps.com` what AWS's SDK docs show). The type never calls, signs or injects
     // for such a host (`net::send` and `bedrock_target` refuse it), though the host's allow-list
     // for `http-request` and the forward does match it.
     "*.awsapps.com",
+    "*.signin.aws",
 ];
 pub const HEADERS: &[&str] = &[
     "authorization",

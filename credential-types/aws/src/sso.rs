@@ -177,8 +177,10 @@ pub fn register_client<H: Host>(h: &mut H, red: &Redactor, region: &str) -> Resu
 }
 
 /// A verification URL the user may be sent to (it is shown, never fetched; amendment 5.3): https
-/// on `device.sso.<region>.amazonaws.com` or on the start URL's own host (IAM Identity Center
-/// answers `https://<name>.awsapps.com/start/#/device?user_code=...`), then nothing, a path, a
+/// on `<region>.signin.aws` (what IAM Identity Center answers today:
+/// `https://<region>.signin.aws/platform/authorize?request_uri=urn%3A...&identitystore_id=d-...`),
+/// `device.sso.<region>.amazonaws.com` or the start URL's own host (AWS's SDK docs show
+/// `https://<name>.awsapps.com/start/#/device?user_code=...`), then nothing, a path, a
 /// query or a fragment; no port or user info; printable ASCII, none of the characters a link
 /// could break out with.
 pub fn verification_url_ok(u: &str, region: &str, start_url: &str) -> bool {
@@ -192,7 +194,8 @@ pub fn verification_url_ok(u: &str, region: &str, start_url: &str) -> bool {
         .and_then(|r| r.split('/').next())
         .unwrap_or("");
     let host_ok = (!start_host.is_empty() && start_host.ends_with(".awsapps.com") && host == start_host)
-        || (crate::fields::is_region(region) && host == format!("device.sso.{region}.amazonaws.com"));
+        || (crate::fields::is_region(region)
+            && (host == format!("device.sso.{region}.amazonaws.com") || host == format!("{region}.signin.aws")));
     host_ok
         && u.len() <= 2048
         && (tail.is_empty() || tail.starts_with(['/', '?', '#']))
