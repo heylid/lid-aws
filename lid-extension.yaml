@@ -2,8 +2,12 @@ format: 1
 name: aws
 title: AWS
 description: >-
-  Signs requests to Amazon Bedrock with your AWS credential (access keys, a role to assume, or
-  IAM Identity Center sign-in). The credential stays in Lid; it never enters a sandbox.
+  Signs requests from Lid and from the agent's sandbox with your AWS credential (access keys, a
+  role to assume, or IAM Identity Center sign-in): the AWS CLI, SDKs, Terraform, kubectl to EKS,
+  SSM and ECR work in the sandbox, and AWS's managed MCP server is available if you turn it on.
+  The credential stays in Lid; it never enters a sandbox.
 credential_types:
   - name: aws
     path: credential-types/aws
+integrations:
+  - integrations/aws.yaml

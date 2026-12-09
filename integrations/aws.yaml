@@ -1,0 +1,78 @@
+name: aws
+title: AWS
+description: >-
+  Signs the agent in to AWS: the AWS CLI, SDKs, Terraform, kubectl to EKS, SSM and ECR work in
+  the sandbox with your credential, which the sandbox never holds. Optionally adds AWS's
+  managed MCP server.
+min_size: null
+instructions: |
+  The AWS CLI, AWS SDKs and Terraform are signed in to AWS in the region `{{params.region}}`
+  (the default; `--region` or `AWS_REGION` changes it). Check with `aws sts get-caller-identity`.
+  The keys in `~/.aws/credentials` are placeholders: Lid signs each request outside the sandbox
+  with the real credential, so do not copy them anywhere or try to read the real ones.
+
+  What works: the `aws` CLI, SDKs (boto3, the Go and JavaScript SDKs, ...) and Terraform's AWS
+  provider; S3 (including `aws s3 cp` and `sync`); `kubectl` to EKS after
+  `aws eks update-kubeconfig --name <cluster> --region <region>` (the token is made for you);
+  SSM Session Manager (`aws ssm start-session`, port forwarding); and Docker or crane against
+  ECR (`docker pull` and `push` work without `docker login` when Docker is installed).
+  That automatic ECR login covers only this account's registry in the region `{{params.region}}`.
+  For another region or account, log in by hand: `aws ecr get-login-password --region <region> |
+  docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`.
+
+  What does not work, by design: presigned URLs (`aws s3 presign`, `aws rds
+  generate-db-auth-token` and other tokens made with the keys on this machine, MSK IAM), and
+  `sts assume-role`, `get-session-token` and `get-federation-token` (and any call that returns
+  credentials), which are refused. If a task needs another role, ask for a credential that
+  assumes that role instead. A request that is refused says why in a `lid_refused` error.
+parameters:
+  - name: region
+    title: Default region
+    description: The region the AWS CLI and SDKs use when a command names none (written to ~/.aws/config).
+    scope: instance
+    kind: string
+    required: false
+    default: us-east-1
+    max_length: 32
+    pattern: "[a-z]{2}(-[a-z]+)+-[0-9]{1,2}"
+  - name: mcp
+    title: AWS MCP server
+    description: >-
+      Give the agent AWS's managed AWS MCP Server (documentation search and AWS API calls),
+      reached through AWS's mcp-proxy-for-aws and signed with your credential.
+    scope: attachment
+    kind: bool
+    default: false
+credentials:
+  - name: aws
+    title: AWS credential
+    description: >-
+      An AWS credential connected in Lid (access keys, a role Lid assumes, or IAM Identity Center
+      sign-in). The agent can do what its IAM permissions allow, so use a role or user with
+      least privilege.
+    accepts:
+      - type: aws
+files:
+  - path: /home/lid/.aws/credentials
+    source: files/aws-credentials
+    mode: "0600"
+    owner: lid
+    write: boot
+  - path: /home/lid/.aws/config
+    source: files/aws-config
+    mode: "0600"
+    owner: lid
+    write: boot
+scripts:
+  - source: scripts/ecr-docker.sh
+    run: boot
+    timeout_s: 120
+mcp:
+  - name: mcp
+    title: AWS MCP Server
+    transport: stdio
+    command: "uvx mcp-proxy-for-aws-cli@2.0.0 https://aws-mcp.us-east-1.api.aws/mcp --metadata AWS_REGION={{params.region | shell}}"
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+    timeout_s: 300
+    when: {param: mcp}
