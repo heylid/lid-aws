@@ -597,6 +597,7 @@ pub fn apply<H: Host>(h: &mut H, req: &Request, current: &Stored) -> Result<Vec<
         return Err("too many headers to sign".into());
     }
     let mut extra: Vec<(&str, &str)> = Vec::new();
+    let mut seen_content_sha = false;
     for (name, value) in &req.headers {
         if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
             return Err("a header value has a line break".into());
@@ -608,11 +609,12 @@ pub fn apply<H: Host>(h: &mut H, req: &Request, current: &Stored) -> Result<Vec<
             "authorization" | "x-amz-date" | "x-amz-security-token" => {
                 return Err("a header the signature sets is given".into());
             }
-            "x-amz-content-sha256" if value != payload => {
-                return Err("x-amz-content-sha256 differs from the payload hash".into());
+            "x-amz-content-sha256" if value != payload || seen_content_sha => {
+                return Err("x-amz-content-sha256 differs from the payload hash or is repeated".into());
             }
             _ => {}
         }
+        seen_content_sha |= name == "x-amz-content-sha256";
         extra.push((name, value));
     }
     let (creds, _) = signing_credentials(h, current)?;

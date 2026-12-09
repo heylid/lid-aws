@@ -152,6 +152,32 @@ pub fn canonical_query(query: &str) -> Result<String, &'static str> {
         .join("&"))
 }
 
+/// A lower-case RFC 7230 token: letters (lower-case), digits and ``!#$%&'*+-.^_`|~``.
+pub fn header_name_ok(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 /// The canonical URI: the path double-encoded, or, for S3, as sent.
 fn canonical_path(path: &str, mode: PathMode) -> String {
     match mode {
@@ -228,17 +254,23 @@ pub fn sign(req: &Request<'_>, creds: &Credentials) -> Result<Signed, &'static s
     if let Some(t) = &creds.session_token {
         headers.push(("x-amz-security-token".into(), t.clone()));
     }
+    // The builtin headers above can't be given again; a name given more than once joins its
+    // trimmed values with `,` in order, as SigV4's canonical headers do.
+    let builtin = headers.len();
     for (n, v) in req.extra_headers {
-        if !n
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err("a header name is not lower-case");
+        if !header_name_ok(n) {
+            return Err("a header name is not a lower-case HTTP token");
         }
-        if headers.iter().any(|(h, _)| h == n) {
-            return Err("a header is given twice");
+        if headers[..builtin].iter().any(|(h, _)| h == n) {
+            return Err("a header the signature sets is given");
         }
-        headers.push((n.to_string(), trim_all(v)));
+        match headers[builtin..].iter_mut().find(|(h, _)| h == n) {
+            Some((_, joined)) => {
+                joined.push(',');
+                joined.push_str(&trim_all(v));
+            }
+            None => headers.push((n.to_string(), trim_all(v))),
+        }
     }
     headers.sort();
     let canonical_headers: String = headers.iter().map(|(n, v)| format!("{n}:{v}\n")).collect();

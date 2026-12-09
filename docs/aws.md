@@ -131,8 +131,10 @@ what the request does: Lid's forward and the proxy decide what may be signed (th
 - Headers: each is signed with its value (whitespace trimmed and collapsed). `host`, if given,
   must be the URL's own (the signer adds it). `authorization`, `x-amz-date` and
   `x-amz-security-token` are refused (the caller strips them: the signature sets them);
-  `x-amz-content-sha256` must equal the payload. A name that is not lower-case, a repeated one
-  or a value with a line break is refused.
+  `x-amz-content-sha256` must equal the payload and appear once. A name must be a lower-case
+  RFC 7230 token (letters, digits and ``!#$%&'*+-.^_`|~``). A name given more than once is signed
+  with its trimmed values joined by `,` in order (64 entries at most, each counted). A value
+  with a line break is refused.
 - Keys: `keys` signs with the stored keys; `role` and `sso` with the session, refused when there
   is none or it has expired.
 - SigV4: signed headers `host`, `x-amz-date`, `x-amz-security-token` (with a session) and the

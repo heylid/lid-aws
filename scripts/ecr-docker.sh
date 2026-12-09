@@ -8,6 +8,12 @@
 # `credsStore`, and it does not change an entry for that registry that something else set.
 set -euo pipefail
 
+export PATH="$HOME/.local/bin:$PATH"
+
+tmp=
+new=
+trap 'rm -f "$tmp" "$new"' EXIT
+
 region={{params.region | shell}}
 version=0.13.0
 base=https://amazon-ecr-credential-helper-releases.s3.us-east-2.amazonaws.com/$version
@@ -39,10 +45,14 @@ if ! command -v "$helper" >/dev/null 2>&1; then
     aarch64 | arm64) arch=arm64; want=$sha256_arm64 ;;
     *) echo "unsupported architecture $(uname -m) for $helper" >&2; exit 1 ;;
   esac
-  bindir=$HOME/.local/bin
-  mkdir -p "$bindir"
+  # /usr/local/bin when it is writable, else ~/.local/bin (on PATH above).
+  if [ -w /usr/local/bin ]; then
+    bindir=/usr/local/bin
+  else
+    bindir=$HOME/.local/bin
+    mkdir -p "$bindir"
+  fi
   tmp=$(mktemp)
-  trap 'rm -f "$tmp"' EXIT
   curl -fsSL --retry 3 -o "$tmp" "$base/linux-$arch/$helper"
   got=$(sha256sum "$tmp" | cut -d' ' -f1)
   if [ "$got" != "$want" ]; then
@@ -51,9 +61,9 @@ if ! command -v "$helper" >/dev/null 2>&1; then
   fi
   install -m 0755 "$tmp" "$bindir/$helper"
 fi
-# Docker finds the helper on its PATH.
+# Docker finds the helper on its PATH (this script's PATH has ~/.local/bin; Docker's must too).
 if ! command -v "$helper" >/dev/null 2>&1; then
-  echo "$helper is installed in $HOME/.local/bin, which is not on PATH" >&2
+  echo "$helper is not on PATH after installing it" >&2
   exit 1
 fi
 

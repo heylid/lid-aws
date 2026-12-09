@@ -1804,6 +1804,19 @@ fn s3_apply_matches_aws_sigv4() {
             "https://bkt.s3.us-east-1.amazonaws.com/?list-type=2&prefix=a%2F%20b&delimiter=%2F&max-keys=1000".into(),
             empty.clone(),
         ),
+        // Hive-style keys: botocore sends `=` and `:` encoded (`%3D`, `%3A`), Go leaves them raw.
+        // Each client signs the path as it sent it, so the type does the same; both forms match
+        // `aws-sigv4` (the path as given, encoded once).
+        (
+            "PUT",
+            "https://bkt.s3.us-east-1.amazonaws.com/year=2020/month=01/part:0.parquet".into(),
+            unsigned.clone(),
+        ),
+        (
+            "PUT",
+            "https://bkt.s3.us-east-1.amazonaws.com/year%3D2020/month%3D01/part%3A0.parquet".into(),
+            unsigned.clone(),
+        ),
         // Path style, another region, a bucket name with dots.
         (
             "GET",
@@ -1852,6 +1865,72 @@ fn s3_apply_matches_aws_sigv4() {
             want,
             "{method} {url} (session)"
         );
+    }
+}
+
+/// A header given more than once is signed with its values joined by `,` in order; names are
+/// lower-case RFC 7230 tokens (`_` and `.` included).
+#[test]
+fn repeated_headers_and_token_names() {
+    let empty = PayloadHash::Sha256(sha256_hex(b""));
+    let url = "https://dynamodb.us-east-1.amazonaws.com/";
+    let headers = [
+        ("x-amz-meta-a", "one"),
+        ("x_under.score", "u"),
+        ("x-amz-meta-a", "  two  words "),
+        ("content-type", "application/json"),
+        ("x-amz-meta-a", "three"),
+    ];
+    let req = scoped("POST", url, &headers, empty.clone(), "us-east-1", "dynamodb");
+    let want = reference_headers("POST", url, &headers, &empty, (AK, SK, None), ("us-east-1", "dynamodb"));
+    assert_eq!(sign_ok(&req, &keys_stored()), want);
+    // The same as the values joined by hand.
+    let joined = [
+        ("x-amz-meta-a", "one,two words,three"),
+        ("x_under.score", "u"),
+        ("content-type", "application/json"),
+    ];
+    let want = reference_headers("POST", url, &joined, &empty, (AK, SK, None), ("us-east-1", "dynamodb"));
+    assert_eq!(sign_ok(&req, &keys_stored()), want);
+    // The signature's own headers can't be repeated or given.
+    for name in ["x-amz-date", "authorization", "x-amz-security-token"] {
+        let req = scoped(
+            "POST",
+            url,
+            &[(name, "a"), (name, "b")],
+            empty.clone(),
+            "us-east-1",
+            "dynamodb",
+        );
+        assert!(harness().apply(NOW, &req, &keys_stored()).unwrap().0.is_err(), "{name}");
+    }
+    let req = scoped(
+        "PUT",
+        "https://bkt.s3.us-east-1.amazonaws.com/k",
+        &[
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+        ],
+        PayloadHash::Literal("UNSIGNED-PAYLOAD".into()),
+        "us-east-1",
+        "s3",
+    );
+    assert!(harness().apply(NOW, &req, &keys_stored()).unwrap().0.is_err());
+    // 64 entries are the most, counted per entry (a repeated name counts each time).
+    let ok: Vec<(String, String)> = (0..64).map(|i| ("x-r".to_string(), i.to_string())).collect();
+    let too_many: Vec<(String, String)> = (0..65).map(|i| ("x-r".to_string(), i.to_string())).collect();
+    for (headers, good) in [(ok, true), (too_many, false)] {
+        let req = Request {
+            headers,
+            ..scoped("GET", url, &[], empty.clone(), "us-east-1", "dynamodb")
+        };
+        assert_eq!(harness().apply(NOW, &req, &keys_stored()).unwrap().0.is_ok(), good);
+    }
+    // Not tokens: upper case, a space, a colon, empty.
+    for name in ["X-A", "x a", "x:a", "", "x\"a", "x(a)"] {
+        let req = scoped("GET", url, &[(name, "1")], empty.clone(), "us-east-1", "dynamodb");
+        let r = harness().apply(NOW, &req, &keys_stored()).unwrap().0;
+        assert!(r.is_err_and(|e| e.contains("lower-case HTTP token")), "{name:?}");
     }
 }
 
@@ -2034,18 +2113,7 @@ fn apply_checks_headers_scope_and_payload() {
         ),
         (
             scoped("GET", url, &[("Content-Type", "x")], empty.clone(), "us-east-1", "s3"),
-            "lower-case",
-        ),
-        (
-            scoped(
-                "GET",
-                url,
-                &[("x-a", "1"), ("x-a", "2")],
-                empty.clone(),
-                "us-east-1",
-                "s3",
-            ),
-            "twice",
+            "lower-case HTTP token",
         ),
         (
             scoped("GET", url, &[("x-a", "1\r\nx-b: 2")], empty.clone(), "us-east-1", "s3"),

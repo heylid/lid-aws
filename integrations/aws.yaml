@@ -16,6 +16,9 @@ instructions: |
   `aws eks update-kubeconfig --name <cluster> --region <region>` (the token is made for you);
   SSM Session Manager (`aws ssm start-session`, port forwarding); and Docker or crane against
   ECR (`docker pull` and `push` work without `docker login` when Docker is installed).
+  That automatic ECR login covers only this account's registry in the region `{{params.region}}`.
+  For another region or account, log in by hand: `aws ecr get-login-password --region <region> |
+  docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`.
 
   What does not work, by design: presigned URLs (`aws s3 presign`, `aws rds
   generate-db-auth-token` and other tokens made with the keys on this machine, MSK IAM), and
