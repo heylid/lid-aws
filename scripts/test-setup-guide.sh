@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Negative tests of the setup guide checks in validate.py: the real extension passes, and each
+# broken copy is refused with the expected message.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+validator=scripts/validate.py
+
+python3 -I "$validator" > /dev/null || fail "the extension itself is invalid"
+
+# fresh: a copy of what the validator reads (not the Rust sources).
+fresh() {
+  rm -rf "$tmp/r"
+  mkdir -p "$tmp/r"
+  cp -r lid-extension.yaml setup.md integrations "$tmp/r/"
+  for d in files scripts; do [ -d "$d" ] && cp -r "$d" "$tmp/r/"; done
+  for c in credential-types/*/Cargo.toml; do
+    [ -f "$c" ] || continue
+    mkdir -p "$tmp/r/$(dirname "$c")"
+    cp "$c" "$tmp/r/$c"
+  done
+  return 0
+}
+# expect NAME MESSAGE: the copy must be refused with MESSAGE.
+expect() {
+  if python3 -I "$validator" "$tmp/r" > /dev/null 2> "$tmp/err"; then fail "$1: passed"; fi
+  grep -qF -- "$2" "$tmp/err" || { cat "$tmp/err" >&2; fail "$1: expected '$2'"; }
+}
+
+fresh; rm "$tmp/r/setup.md"
+expect missing-file "does not exist"
+
+fresh; sed -i '/^setup:/d' "$tmp/r/lid-extension.yaml"
+expect no-key "setup is missing"
+
+fresh; sed -i 's|^setup: .*|setup: ../setup.md|' "$tmp/r/lid-extension.yaml"
+expect path-escape "leaves the repo"
+
+fresh; head -c 17000 /dev/zero | tr '\0' 'a' >> "$tmp/r/setup.md"
+expect too-big "more than 16384"
+
+fresh; printf '\n{{credentials.x}}\n' >> "$tmp/r/setup.md"
+expect template "contains a template"
+
+fresh; sed -i 's/^## Failures$/## Problems/' "$tmp/r/setup.md"
+expect no-failures "no '## Failures' section"
+
+fresh; printf '\xff\xfe' >> "$tmp/r/setup.md"
+expect not-utf8 "not UTF-8"
+
+echo "setup guide tests passed"

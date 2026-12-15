@@ -9,5 +9,6 @@ description: >-
 credential_types:
   - name: aws
     path: credential-types/aws
+setup: setup.md
 integrations:
   - integrations/aws.yaml

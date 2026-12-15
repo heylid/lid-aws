@@ -15,6 +15,12 @@
     "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,29}$" },
     "title": { "type": "string", "minLength": 1, "maxLength": 80 },
     "description": { "type": "string", "maxLength": 500 },
+    "setup": {
+      "description": "The setup guide (epic heylid/lid-system-docs#139): the path of a Markdown file in the repository, at most 16 KiB, taken as it is (no templates). For each credential the extension uses: where to create it, the exact permissions and why, common failures and their fixes, and what to choose for each parameter. Served by `GET /v1/extensions/{name}/setup` and the setup agent.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
     "integrations": {
       "type": "array",
       "minItems": 1,

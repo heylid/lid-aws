@@ -5,17 +5,20 @@ Also checks that every `source:` file exists and stays inside the repo.
 """
 import json
 import pathlib
+import re
 import sys
 
 import jsonschema
 import yaml
 
-root = pathlib.Path(__file__).resolve().parent.parent
+here = pathlib.Path(__file__).resolve().parent.parent
+# An optional argument names another extension directory (the tests use it).
+root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else here
 errors = []
 
 
 def load_schema(name):
-    return json.loads((root / "schemas" / name).read_text())
+    return json.loads((here / "schemas" / name).read_text())
 
 
 def check(doc, schema, label):
@@ -40,6 +43,32 @@ for rel in ext.get("integrations", []):
                 errors.append(f"{rel}: source {src} leaves the repo")
             elif not p.is_file():
                 errors.append(f"{rel}: source {src} does not exist")
+
+# The setup guide (epic heylid/lid-system-docs#139, contract section 4): a Markdown file in this
+# repository, at most 16 KiB, no templates.
+SETUP_MAX = 16 * 1024
+setup = ext.get("setup")
+if setup is None:
+    errors.append("lid-extension.yaml: setup is missing")
+else:
+    sp = (root / setup).resolve()
+    if pathlib.PurePosixPath(setup).is_absolute() or ".." in pathlib.PurePosixPath(setup).parts or root not in sp.parents:
+        errors.append(f"lid-extension.yaml: setup {setup} leaves the repo")
+    elif not sp.is_file():
+        errors.append(f"lid-extension.yaml: setup {setup} does not exist")
+    else:
+        raw = sp.read_bytes()
+        if len(raw) > SETUP_MAX:
+            errors.append(f"{setup}: {len(raw)} bytes, more than {SETUP_MAX}")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"{setup}: not UTF-8")
+            text = ""
+        if "{{" in text or "{%" in text:
+            errors.append(f"{setup}: contains a template")
+        if not re.search(r"^## Failures$", text, re.M):
+            errors.append(f"{setup}: no '## Failures' section")
 
 if errors:
     print("\n".join(errors), file=sys.stderr)
