@@ -39,6 +39,19 @@ expect no-key "setup is missing"
 fresh; sed -i 's|^setup: .*|setup: ../setup.md|' "$tmp/r/lid-extension.yaml"
 expect path-escape "leaves the repo"
 
+fresh; cp "$tmp/r/setup.md" "$tmp/outside.md"; ln -sf "$tmp/outside.md" "$tmp/r/setup.md"
+expect symlink-out "leaves the repo"
+
+# Padded with two-byte characters to under 16384 characters but over 16384 bytes.
+fresh; python3 -I -c '
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+t += "\u00e9" * (16300 - len(t))
+assert len(t) < 16384 and len(t.encode()) > 16384
+open(p, "w", encoding="utf-8").write(t)' "$tmp/r/setup.md"
+expect too-big-in-bytes "more than 16384"
+
 fresh; head -c 17000 /dev/zero | tr '\0' 'a' >> "$tmp/r/setup.md"
 expect too-big "more than 16384"
 

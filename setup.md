@@ -41,7 +41,7 @@ Source: [Managing access keys for IAM users](https://docs.aws.amazon.com/IAM/lat
    require an external ID, add `"Condition": {"StringEquals": {"sts:ExternalId": "<value>"}}`
    and enter the same value as the external ID in Lid.
 3. The user also needs `sts:AssumeRole` on the role's ARN in its own policy.
-4. In Lid give: the user's keys, the **role ARN** (`arn:aws:iam::<account>:role/<name>`), and
+4. In Lid give: the user's keys, the **role ARN** (`arn:aws:iam::<account>:role/<name>`; `arn:aws-us-gov:...` in the `aws-us-gov` partition), and
    optionally the external ID and a session name (default `lid`).
 
 Source: [The confused deputy problem](https://docs.aws.amazon.com/IAM/latest/UserGuide/confused-deputy.html).
@@ -65,7 +65,7 @@ Source: [Getting IAM Identity Center user credentials](https://docs.aws.amazon.c
 
 ## Permissions for models (Bedrock)
 
-What Lid needs to run a model from the account behind this credential:
+What Lid needs to run a model from the account behind this credential (in the `aws-us-gov` partition use `arn:aws-us-gov:` ARNs, and enable models on the Bedrock console's **Model access** page):
 
 ```json
 {
@@ -105,7 +105,7 @@ first call instead and then remove it.
   organization: in the Bedrock console choose **Model catalog**, an Anthropic model, and
   complete the form.
 - Use the Region of the Lid Bedrock connection. A model offered only through an inference profile
-  needs the profile's id (for example `us.anthropic.claude-...`) as the model. Find ids with
+  needs the profile's id (for example `us.anthropic.claude-...`; prefixes such as `us.`, `eu.`, `apac.` and `global.` exist) as the model. Find ids with
   `aws bedrock list-inference-profiles --region <region>`.
 - If Service Control Policies block a Region, a cross-Region profile fails when any of its
   destination Regions is blocked.
@@ -121,9 +121,9 @@ Sources: [Request access to models](https://docs.aws.amazon.com/bedrock/latest/u
 Give the credential only what the agent's tasks need. It can do anything the IAM permissions
 allow. Start from nothing and add, for example:
 
-- Look around: the AWS managed policy `ReadOnlyAccess`.
-- S3: `s3:GetObject`, `s3:PutObject`, `s3:ListBucket` on the one bucket.
-- ECR: `ecr:GetAuthorizationToken` and the pull and push actions on the repository.
+- Look around: the managed policy `ViewOnlyAccess` (resources and basic metadata). `ReadOnlyAccess` also reads data, for example DynamoDB items.
+- S3: `s3:ListBucket` on the bucket's ARN, and `s3:GetObject`, `s3:PutObject` on `<bucket ARN>/*`.
+- ECR: `ecr:GetAuthorizationToken` (resource `*`), and on the repository the layer, image and upload actions your pull or push needs (see AWS's ECR permissions page).
 - EKS: `eks:DescribeCluster`, and an EKS access entry for the identity in the cluster.
 
 Settings:
@@ -131,7 +131,7 @@ Settings:
 | Where | Name | What to enter |
 |---|---|---|
 | Integration | Default region | The Region the CLI and SDKs use when a command names none (default `us-east-1`; a Region such as `eu-west-1`) |
-| Attachment | `mcp` (default off) | On adds AWS's managed MCP server, signed with this credential. Its tools can do what the credential can. |
+| Attachment | `mcp` (default off) | On adds AWS's managed MCP server, signed with this credential. Its tools can do what the credential can. If the server answers AccessDenied, check AWS's current MCP server permissions: they may need extra IAM actions. |
 
 **Refused by design, even with the permissions:** presigned URLs and other tokens made with the
 local keys (`aws s3 presign`, RDS and MSK IAM tokens), and `sts assume-role`, `get-session-token`
@@ -146,12 +146,12 @@ Docker's automatic ECR login covers only this account's registry in the default 
 |---|---|
 | Connect refuses a field: access key ID not `AKIA...`, secret not 40 characters, bad role ARN, start URL not `https://<name>.awsapps.com/start` | A typo or the wrong kind of value. `ASIA...` keys are temporary and are refused. Copy the values again. |
 | `InvalidClientTokenId`, `SignatureDoesNotMatch` when connecting | The key ID or secret is wrong, or the key is deactivated or deleted. Create a new key. |
-| `AccessDenied ... not authorized to perform: sts:AssumeRole` | The role's trust policy doesn't allow the user, the external ID differs, or the user's policy lacks `sts:AssumeRole` on the role. |
+| `AccessDenied` on `sts:AssumeRole` | The role's trust policy doesn't allow the user, the external ID differs, or the user's policy lacks `sts:AssumeRole` on the role. |
 | Device sign-in times out or `expired_token` | The code expired (30 minutes at most). Start again. |
 | Credential shows it needs **Sign in again** | The IAM Identity Center sign-in lapsed, or AWS refused the credential. Sign in again, or replace the keys. |
 | `AccessDeniedException` calling a model | The identity can't invoke it (check the policy and the profile's Regions), the Anthropic form is not done, the Marketplace subscription is still completing (up to 15 minutes) or failed for lack of permission, or an SCP blocks the Region. |
-| `Invocation of model ID ... with on-demand throughput isn't supported. Retry your request with the ID or ARN of an inference profile` | Use the inference profile id (`us.`, `eu.`, `global.` prefix) as the model. |
+| A model call is refused because the model can't be invoked on demand and needs an inference profile | Use the inference profile id (for example with a `us.`, `eu.` or `global.` prefix) as the model. |
 | `lid_refused` in the sandbox | A call Lid never signs (see above). Use a credential for the other role, or another approach. |
 | A request to another Region or account's ECR needs login | Do it by hand: `aws ecr get-login-password --region <region> \| docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`. |
 
-Error names are AWS's and may differ by service.
+Error codes are AWS's. Rows without a code describe a symptom.
