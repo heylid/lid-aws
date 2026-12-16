@@ -25,6 +25,41 @@ instructions: |
   `sts assume-role`, `get-session-token` and `get-federation-token` (and any call that returns
   credentials), which are refused. If a task needs another role, ask for a credential that
   assumes that role instead. A request that is refused says why in a `lid_refused` error.
+
+  The AWS MCP Server (only if this attachment turns it on) is a remote server that Lid signs
+  with the credential; it needs no sandbox. Its endpoint is `us-east-1`, and the region
+  `{{params.region}}` goes in each request's `_meta` as `AWS_REGION`, so name another region in
+  a call when you need one. **What this switch lets you do.** With it on, you can run commands
+  and code **inside AWS** as the user's credential, in a place Lid cannot see into. Lid refuses
+  the obvious ways to get new credentials out, and checks every answer before you read it, but
+  it detects only careless leaks: **whatever the IAM policy allows, you can do, and if you try
+  you can send data out by a path Lid does not see.** The user's IAM policy is the limit. Do not
+  try to get credentials out of AWS (`assume-role`, access keys, tokens); Lid refuses the
+  obvious attempts, and the policy below should deny the rest. Do not use
+  `aws___get_presigned_url`: its URL carries the real credential, so Lid refuses the answer; use
+  `aws s3 cp` in the sandbox, which Lid signs.
+
+  The policy the user should apply to the credential's principal, which denies these actions
+  only when they come through the AWS MCP Server (it does not change what the AWS CLI in the
+  sandbox may do):
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Deny",
+      "Action": [
+        "sts:AssumeRole", "sts:AssumeRoleWithSAML", "sts:AssumeRoleWithWebIdentity",
+        "sts:GetSessionToken", "sts:GetFederationToken", "sts:AssumeRoot",
+        "iam:CreateAccessKey", "iam:CreateLoginProfile",
+        "iam:CreateServiceSpecificCredential",
+        "cognito-identity:GetCredentialsForIdentity", "ecr:GetAuthorizationToken"
+      ],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:CalledViaAWSMCP": "aws-mcp.amazonaws.com"}}
+    }]
+  }
+  ```
 parameters:
   - name: region
     title: Default region
@@ -38,8 +73,9 @@ parameters:
   - name: mcp
     title: AWS MCP server
     description: >-
-      Give the agent AWS's managed AWS MCP Server (documentation search and AWS API calls),
-      reached through AWS's mcp-proxy-for-aws and signed with your credential.
+      Give the agent AWS's managed AWS MCP Server (documentation search, and AWS API calls and
+      scripts). The agent can run code and API calls inside AWS as your credential. It needs no
+      sandbox: Lid signs each request with your credential.
     scope: attachment
     kind: bool
     default: false
@@ -70,9 +106,13 @@ scripts:
 mcp:
   - name: mcp
     title: AWS MCP Server
-    transport: stdio
-    command: "uvx mcp-proxy-for-aws-cli@2.0.0 https://aws-mcp.us-east-1.api.aws/mcp --metadata AWS_REGION={{params.region | shell}}"
-    env:
-      AWS_EC2_METADATA_DISABLED: "true"
+    transport: http
+    url: https://aws-mcp.us-east-1.api.aws/mcp
+    credential: aws
+    meta:
+      AWS_REGION: "{{params.region}}"
+    probe:
+      tool: aws___list_regions
+      arguments: {}
     timeout_s: 300
     when: {param: mcp}
