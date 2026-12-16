@@ -41,7 +41,8 @@ instructions: |
 
   The policy the user should apply to the credential's principal, which denies these actions
   only when they come through the AWS MCP Server (it does not change what the AWS CLI in the
-  sandbox may do):
+  sandbox may do). The list is Lid's, not AWS's: the actions Lid knows return or mint
+  credentials, the same list Lid's own test identity carries. AWS may add others, so review it:
 
   ```json
   {
@@ -49,11 +50,30 @@ instructions: |
     "Statement": [{
       "Effect": "Deny",
       "Action": [
-        "sts:AssumeRole", "sts:AssumeRoleWithSAML", "sts:AssumeRoleWithWebIdentity",
-        "sts:GetSessionToken", "sts:GetFederationToken", "sts:AssumeRoot",
-        "iam:CreateAccessKey", "iam:CreateLoginProfile",
+        "sts:AssumeRole",
+        "sts:AssumeRoleWithSAML",
+        "sts:AssumeRoleWithWebIdentity",
+        "sts:AssumeRoot",
+        "sts:GetSessionToken",
+        "sts:GetFederationToken",
+        "iam:CreateAccessKey",
+        "iam:CreateLoginProfile",
+        "iam:UpdateLoginProfile",
         "iam:CreateServiceSpecificCredential",
-        "cognito-identity:GetCredentialsForIdentity", "ecr:GetAuthorizationToken"
+        "iam:ResetServiceSpecificCredential",
+        "cognito-identity:GetCredentialsForIdentity",
+        "cognito-identity:GetOpenIdToken",
+        "ecr:GetAuthorizationToken",
+        "ecr-public:GetAuthorizationToken",
+        "codeartifact:GetAuthorizationToken",
+        "s3:CreateSession",
+        "sso:GetRoleCredentials",
+        "redshift:GetClusterCredentials",
+        "redshift:GetClusterCredentialsWithIAM",
+        "ec2-instance-connect:SendSSHPublicKey",
+        "lightsail:GetInstanceAccessDetails",
+        "ssm:StartSession",
+        "ssm:ResumeSession"
       ],
       "Resource": "*",
       "Condition": {"StringEquals": {"aws:CalledViaAWSMCP": "aws-mcp.amazonaws.com"}}
@@ -114,6 +134,6 @@ mcp:
     probe:
       tool: aws___get_tasks
       arguments:
-        task_ids: lid-probe
+        task_ids: ["lid-probe"]
     timeout_s: 300
     when: {param: mcp}

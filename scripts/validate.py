@@ -28,6 +28,17 @@ def check(doc, schema, label):
 PENDING_MCP = ("meta", "probe")
 
 
+def json_ok(v, depth=1):
+    """A probe argument: a JSON value of depth at most 3 and at most 1 KiB."""
+    def d(x):
+        if isinstance(x, list):
+            return 1 + max((d(i) for i in x), default=0)
+        if isinstance(x, dict):
+            return 1 + max((d(i) for i in x.values()), default=0)
+        return 0
+    return d(v) <= 3 and len(json.dumps(v).encode()) <= 1024
+
+
 def check_pending(doc, label):
     """`meta` and `probe` on an `mcp` entry (epic 117, AI23 and AI30) are not in the vendored
     schema yet (it comes from lid-profiles). Check their shape here, as the contract gives it,
@@ -55,10 +66,10 @@ def check_pending(doc, label):
                 and set(probe) <= {"tool", "arguments"}
                 and isinstance(probe.get("tool"), str) and probe["tool"]
                 and isinstance(args, dict) and len(args) <= 8
-                and all(isinstance(k, str) and isinstance(v, str) and len(v.encode()) <= 1024 for k, v in args.items())
+                and all(isinstance(k, str) and json_ok(v) for k, v in args.items())
             )
             if not ok:
-                errors.append(f"{where}: probe must be {{tool, arguments}} (at most 8 string arguments)")
+                errors.append(f"{where}: probe must be {{tool, arguments}} (at most 8 JSON arguments, depth 3, 1 KiB each)")
 
 
 ext = yaml.safe_load((root / "lid-extension.yaml").read_text())
