@@ -31,7 +31,8 @@ log in to ECR (`scripts/ecr-docker.sh`), instructions for the agent, and, if the
 it on, AWS's managed AWS MCP Server, a remote `http` server at `https://aws-mcp.us-east-1.api.aws/mcp`
 that needs no sandbox: lid-credentials signs each request with the credential (service
 `aws-mcp`, the region in `_meta.AWS_REGION`), and a test run makes one signed read-only call
-(`aws___list_regions`, the `probe`). It runs commands inside AWS with the credential's
+(`aws___get_tasks` with a dummy task id, the `probe`: read-only, and unlike `tools/list` or
+`aws___list_regions` it needs a valid signature). It runs commands inside AWS with the credential's
 permissions, so **IAM is the boundary**: the instructions carry the deny policy
 (`aws:CalledViaAWSMCP`) to apply, and the switch is off by default. The real credential never
 enters the sandbox.

@@ -112,7 +112,8 @@ mcp:
     meta:
       AWS_REGION: "{{params.region}}"
     probe:
-      tool: aws___list_regions
-      arguments: {}
+      tool: aws___get_tasks
+      arguments:
+        task_ids: lid-probe
     timeout_s: 300
     when: {param: mcp}
