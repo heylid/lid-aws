@@ -5,6 +5,7 @@ Also checks that every `source:` file exists and stays inside the repo.
 """
 import json
 import pathlib
+import re
 import sys
 
 import jsonschema
