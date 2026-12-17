@@ -11,4 +11,4 @@ last changed `schemas/`, epic 117). `integration.json` has the MCP `credential` 
 and the `mcp` entries' `meta` and `probe` of epic 117 (amendments AI23 and AI30).
 
 The schema cannot express every limit: `scripts/validate.py` also checks that `meta` and `probe`
-are on http servers with a credential, and that a probe argument is at most 3 deep and 1 KiB.
+are on http servers, that `probe` needs a credential, and that a probe argument is at most 3 deep and 1 KiB.
