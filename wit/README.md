@@ -9,8 +9,8 @@ identical. Don't edit it here: change it in lid-credentials and copy it again.
 the `operation` export and `sandbox` in the metadata. This crate is built against 0.3.0 only;
 0.1.0 and 0.2.0 (epic #109) are not vendored.
 
-Copied from: heylid/lid-credentials, branch `epic-117-aws-gcp-sandboxes`, commit
-`6f36b4ace17c9df5ef8c4c2b68b006253535a4fe`.
+Copied from: heylid/lid-credentials main, commit `c3f31a173ed9675d5de72d726b7fbdb8b36f05a5` (the commit
+that last changed `wit/0.3.0/credential-type.wit`; the file is byte-identical to the earlier copy).
 
 lid-credentials' CI compares the versions vendored here; `scripts/check-wit.sh [branch]` does
 the same by hand (it needs `gh` with read access to lid-credentials).

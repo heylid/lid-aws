@@ -140,6 +140,25 @@
         "env": { "type": "object", "maxProperties": 50, "additionalProperties": { "type": "string" } },
         "timeout_s": { "type": "integer", "minimum": 1, "maximum": 600 },
         "credential": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+        "meta": {
+          "type": "object",
+          "maxProperties": 8,
+          "propertyNames": { "pattern": "^[A-Za-z][A-Za-z0-9_./-]{0,63}$" },
+          "additionalProperties": { "type": "string", "maxLength": 256 }
+        },
+        "probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool"],
+          "properties": {
+            "tool": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "arguments": {
+              "type": "object",
+              "maxProperties": 8,
+              "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$" }
+            }
+          }
+        },
         "when": { "$ref": "#/definitions/when" }
       }
     }
