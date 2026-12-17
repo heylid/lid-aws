@@ -5,7 +5,6 @@ Also checks that every `source:` file exists and stays inside the repo.
 """
 import json
 import pathlib
-import re
 import sys
 
 import jsonschema
@@ -25,10 +24,7 @@ def check(doc, schema, label):
         errors.append(f"{label}: {where}: {e.message}")
 
 
-PENDING_MCP = ("meta", "probe")
-
-
-def json_ok(v, depth=1):
+def json_ok(v):
     """A probe argument: a JSON value of depth at most 3 and at most 1 KiB."""
     def d(x):
         if isinstance(x, list):
@@ -39,37 +35,20 @@ def json_ok(v, depth=1):
     return d(v) <= 3 and len(json.dumps(v).encode()) <= 1024
 
 
-def check_pending(doc, label):
-    """`meta` and `probe` on an `mcp` entry (epic 117, AI23 and AI30) are not in the vendored
-    schema yet (it comes from lid-profiles). Check their shape here, as the contract gives it,
-    and take them out so the schema sees the rest. Remove when the schemas have them."""
+def check_extra(doc, label):
+    """What the vendored schema does not say about an `mcp` entry's `meta` and `probe` (epic 117,
+    AI23 and AI30): they are for http servers with a credential, and a probe argument is at most
+    3 deep and 1 KiB serialized (a schema can't express the depth or the bytes)."""
     for m in doc.get("mcp", []):
-        meta, probe = m.pop("meta", None), m.pop("probe", None)
+        meta, probe = m.get("meta"), m.get("probe")
         where = f"{label}: mcp/{m.get('name')}"
         if (meta is not None or probe is not None) and m.get("transport") != "http":
             errors.append(f"{where}: meta and probe are for http servers only")
         if probe is not None and "credential" not in m:
             errors.append(f"{where}: probe needs a credential")
-        if meta is not None:
-            ok = isinstance(meta, dict) and len(meta) <= 8
-            ok = ok and all(
-                isinstance(k, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_./-]{0,63}", k)
-                and isinstance(v, str) and len(v.encode()) <= 256
-                for k, v in meta.items()
-            )
-            if not ok:
-                errors.append(f"{where}: meta must be at most 8 string values with valid keys")
-        if probe is not None:
-            args = probe.get("arguments", {}) if isinstance(probe, dict) else None
-            ok = (
-                isinstance(probe, dict)
-                and set(probe) <= {"tool", "arguments"}
-                and isinstance(probe.get("tool"), str) and probe["tool"]
-                and isinstance(args, dict) and len(args) <= 8
-                and all(isinstance(k, str) and json_ok(v) for k, v in args.items())
-            )
-            if not ok:
-                errors.append(f"{where}: probe must be {{tool, arguments}} (at most 8 JSON arguments, depth 3, 1 KiB each)")
+        args = probe.get("arguments", {}) if isinstance(probe, dict) else {}
+        if isinstance(args, dict) and not all(json_ok(v) for v in args.values()):
+            errors.append(f"{where}: probe arguments must be at most depth 3 and 1 KiB each")
 
 
 ext = yaml.safe_load((root / "lid-extension.yaml").read_text())
@@ -77,7 +56,7 @@ check(ext, load_schema("extension.json"), "lid-extension.yaml")
 integration_schema = load_schema("integration.json")
 for rel in ext.get("integrations", []):
     doc = yaml.safe_load((root / rel).read_text())
-    check_pending(doc, rel)
+    check_extra(doc, rel)
     check(doc, integration_schema, rel)
     for kind in ("files", "scripts"):
         for prim in doc.get(kind, []):
