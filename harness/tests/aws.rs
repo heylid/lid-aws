@@ -2405,3 +2405,33 @@ fn eks_token_signs_for_an_sso_session_too() {
     assert!(url.contains("X-Amz-Security-Token="), "{url}");
     assert_eq!(r.expires_at, Some(NOW + 840));
 }
+
+/// The managed AWS MCP Server (epic 117 amendment AI21, AI24): the forward sends the scope
+/// `{region: us-east-1, service: aws-mcp}` for `POST https://aws-mcp.us-east-1.api.aws/mcp` with
+/// the body's SHA-256 and no other headers (Lid signs `host` and `x-amz-date`, as for Bedrock).
+/// The type signs it exactly as botocore's SigV4 would for service `aws-mcp`.
+#[test]
+fn apply_signs_the_aws_mcp_server_as_service_aws_mcp() {
+    let url = "https://aws-mcp.us-east-1.api.aws/mcp";
+    // `_meta` is in the body, so it is inside the hash.
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"AWS_REGION":"eu-west-1"}}}"#;
+    let payload = PayloadHash::Sha256(sha256_hex(body));
+    let req = scoped("POST", url, &[], payload.clone(), "us-east-1", "aws-mcp");
+    for (stored, creds) in [
+        (keys_stored(), (AK, SK, None)),
+        (role_stored(NOW + 3000), (TMP_AK, TMP_SK, Some(TMP_TOKEN))),
+    ] {
+        let got = sign_ok(&req, &stored);
+        assert_eq!(
+            got,
+            reference_headers("POST", url, &[], &payload, creds, ("us-east-1", "aws-mcp"))
+        );
+        let auth = &got.iter().find(|(k, _)| k == "authorization").expect("authorization").1;
+        assert!(auth.contains("/us-east-1/aws-mcp/aws4_request"), "{auth}");
+        assert!(auth.contains("SignedHeaders=host;x-amz-date"), "{auth}");
+        assert_eq!(creds.2.is_some(), got.iter().any(|(k, _)| k == "x-amz-security-token"));
+    }
+    // A scope for another service gives another signature: the service is the scope's, not the host's.
+    let other = scoped("POST", url, &[], payload, "us-east-1", "bedrock");
+    assert_ne!(sign_ok(&other, &keys_stored()), sign_ok(&req, &keys_stored()));
+}

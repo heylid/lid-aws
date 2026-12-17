@@ -28,8 +28,14 @@ permissions. The details (requests, renewal, errors, limits) are in [`docs/aws.m
 The **`aws` integration** (`integrations/aws.yaml`) sets up a sandbox: `~/.aws/credentials` and
 `~/.aws/config` with placeholder keys and the region (a parameter), a boot script that lets Docker
 log in to ECR (`scripts/ecr-docker.sh`), instructions for the agent, and, if the attachment turns
-it on, AWS's managed AWS MCP Server (`uvx mcp-proxy-for-aws-cli`, pinned). The real credential
-never enters the sandbox.
+it on, AWS's managed AWS MCP Server, a remote `http` server at `https://aws-mcp.us-east-1.api.aws/mcp`
+that needs no sandbox: lid-credentials signs each request with the credential (service
+`aws-mcp`, the region in `_meta.AWS_REGION`), and a test run makes one signed read-only call
+(`aws___get_tasks` with a dummy task id, the `probe`: read-only, and unlike `tools/list` or
+`aws___list_regions` it needs a valid signature). It runs commands inside AWS with the credential's
+permissions, so **IAM is the boundary**: the instructions carry the deny policy
+(`aws:CalledViaAWSMCP`) to apply, and the switch is off by default. The real credential never
+enters the sandbox.
 
 What the IAM identity needs: whatever the agent is to do; for Lid's own Bedrock use,
 `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` (Converse and ConverseStream

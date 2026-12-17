@@ -131,7 +131,9 @@ Settings:
 | Where | Name | What to enter |
 |---|---|---|
 | Integration | Default region | The Region the CLI and SDKs use when a command names none (default `us-east-1`; a Region such as `eu-west-1`) |
-| Attachment | `mcp` (default off) | On adds AWS's managed MCP server, signed with this credential. Its tools can do what the credential can. If the server answers AccessDenied, check AWS's current MCP server permissions: they may need extra IAM actions. |
+| Attachment | `mcp` (default off) | On adds AWS's managed AWS MCP Server, a remote server that needs no sandbox: Lid signs each request with this credential. It runs commands and code inside AWS with the credential's permissions, so IAM is the limit. AWS now checks the downstream service's permissions; its `aws-mcp:*` actions no longer have effect. |
+
+To block risky actions only when they come through that server, apply the deny policy on `aws:CalledViaAWSMCP` that the integration's agent instructions carry, and review it: its list is Lid's, not AWS's. The test run makes one read-only call to the server (to check the signature).
 
 **Refused by design, even with the permissions:** presigned URLs and other tokens made with the
 local keys (`aws s3 presign`, RDS and MSK IAM tokens), and `sts assume-role`, `get-session-token`
@@ -154,4 +156,5 @@ Docker's automatic ECR login covers only this account's registry in the default 
 | `lid_refused` in the sandbox | A call Lid never signs (see above). Use a credential for the other role, or another approach. |
 | A request to another Region or account's ECR needs login | Do it by hand: `aws ecr get-login-password --region <region> \| docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`. |
 
+MCP source: [Understanding IAM for managed AWS MCP servers](https://aws.amazon.com/blogs/security/understanding-iam-for-managed-aws-mcp-servers).
 Error codes are AWS's. Rows without a code describe a symptom.

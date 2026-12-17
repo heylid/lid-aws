@@ -139,6 +139,7 @@
         "command": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "env": { "type": "object", "maxProperties": 50, "additionalProperties": { "type": "string" } },
         "timeout_s": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "credential": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
         "when": { "$ref": "#/definitions/when" }
       }
     }
