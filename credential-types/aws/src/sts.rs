@@ -51,7 +51,7 @@ fn signed_request(
     } else {
         format!("https://{host}/?{query}")
     };
-    let url = sigv4::parse_url(&url_s).map_err(|e| Fail::Other(format!("STS: {e}")))?;
+    let url = sigv4::parse_url(&url_s, sigv4::PathMode::Strict).map_err(|e| Fail::Other(format!("STS: {e}")))?;
     let mut headers = Vec::new();
     if !body.is_empty() {
         headers.push((
@@ -63,7 +63,8 @@ fn signed_request(
         &sigv4::Request {
             method,
             url: &url,
-            payload_sha256: &sha256_hex(&body),
+            path: sigv4::PathMode::Strict,
+            payload: &sha256_hex(&body),
             region,
             service: "sts",
             time: h.now(),

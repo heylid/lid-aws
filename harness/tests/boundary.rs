@@ -130,17 +130,11 @@ fn the_network_checks() {
         "https://sts.us-east-1.amazonaws.com:8443/",
         "https://user:pw@sts.us-east-1.amazonaws.com/",
         "https://[::1]/",
-        // Pattern misses: names customers control under .amazonaws.com, the global STS (no
-        // label where `*` is), two labels where one `*` is, a trailing dot.
-        "https://my-bucket.s3.amazonaws.com/",
-        "https://attacker-bucket.s3.us-east-1.amazonaws.com/",
-        "https://ec2-1-2-3-4.compute-1.amazonaws.com/",
-        "https://abc123.execute-api.us-east-1.amazonaws.com/",
-        "https://sts.amazonaws.com/",
-        "https://sts.evil.us-east-1.amazonaws.com/",
-        "https://bedrock.a.b.amazonaws.com/",
-        "https://portal.sso.x.y.amazonaws.com/",
+        // Pattern misses: a trailing dot, an underscore, upper case, a bare suffix.
         "https://sts.us-east-1.amazonaws.com./",
+        "https://sts.us_east.amazonaws.com/",
+        "https://api.aws/",
+        "https://evilapi.aws/",
     ] {
         assert!(check_request(&req(bad), &patterns, &public).is_err(), "{bad}");
     }
@@ -172,13 +166,26 @@ fn patterns_and_shown_urls() {
     let p = patterns();
     assert!(matches_pattern("bedrock-runtime.us-east-1.amazonaws.com", &p));
     assert!(matches_pattern("device.sso.eu-west-1.amazonaws.com", &p));
+    // `**.` is one or more labels (WIT 0.3.0): any AWS API host, the names customers control
+    // under it included (what `apply` may sign is the type's own business, and the callers').
+    for hit in [
+        "my-bucket.s3.amazonaws.com",
+        "a.b.c.s3.us-east-1.amazonaws.com",
+        "ec2-1-2-3-4.compute-1.amazonaws.com",
+        "abc123.execute-api.us-east-1.amazonaws.com",
+        "sts.amazonaws.com",
+        "aws-mcp.us-east-1.api.aws",
+        "bedrock.us.east.amazonaws.com",
+        "x.amazonaws.com",
+    ] {
+        assert!(matches_pattern(hit, &p), "{hit}");
+    }
     for miss in [
         "amazonaws.com.evil.example",
         "evilamazonaws.com",
         ".amazonaws.com",
-        "my-bucket.s3.amazonaws.com",
-        "ec2-1-2-3-4.compute-1.amazonaws.com",
-        "bedrock.us.east.amazonaws.com",
+        "api.aws",
+        "evilapi.aws",
         "bedrock..amazonaws.com",
         "Bedrock.us-east-1.amazonaws.com",
         "bedrock.us-east-1.amazonaws.com.",
@@ -192,8 +199,7 @@ fn patterns_and_shown_urls() {
         &p
     ));
     for bad in [
-        "https://my-bucket.s3.amazonaws.com/device",
-        "https://abc.execute-api.eu-west-1.amazonaws.com/",
+        "https://abc.execute-api.eu-west-1.evil.example/",
         "http://device.sso.eu-west-1.amazonaws.com/",
         "https://device.sso.eu-west-1.amazonaws.com:8443/",
     ] {

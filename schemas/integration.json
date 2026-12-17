@@ -1,0 +1,147 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://heylid.com/schemas/lid-extension-integration.json",
+  "title": "An integration manifest of an extension",
+  "description": "Contract 1.2. The schema checks shapes and limits; the build also checks names across the manifest, `content` xor `source`, `when`, and the references in templates.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "title"],
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,29}$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "description": { "type": "string", "maxLength": 500 },
+    "min_size": { "enum": ["small", "standard", "large", null] },
+    "instructions": { "type": "string", "maxLength": 8192 },
+    "parameters": { "type": "array", "maxItems": 20, "items": { "$ref": "#/definitions/parameter" } },
+    "credentials": { "type": "array", "maxItems": 4, "items": { "$ref": "#/definitions/slot" } },
+    "scripts": { "type": "array", "maxItems": 20, "items": { "$ref": "#/definitions/script" } },
+    "files": { "type": "array", "maxItems": 20, "items": { "$ref": "#/definitions/file" } },
+    "mcp": { "type": "array", "maxItems": 4, "items": { "$ref": "#/definitions/mcp" } }
+  },
+  "definitions": {
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "title", "scope", "kind"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "scope": { "enum": ["instance", "attachment"] },
+        "kind": { "enum": ["string", "bool", "enum"] },
+        "required": { "type": "boolean" },
+        "default": { "type": ["string", "boolean"] },
+        "pattern": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "max_length": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }
+      }
+    },
+    "slot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "title", "accepts"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "accepts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "rules": { "$ref": "#/definitions/rules" }
+            }
+          }
+        }
+      }
+    },
+    "rules": {
+      "description": "lid-credentials' usage rules, exactly.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" }
+        },
+        "placements": { "type": "array", "maxItems": 20, "items": { "type": "object" } },
+        "dummy": { "type": "object" },
+        "test": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["method", "url"],
+          "properties": {
+            "method": { "enum": ["GET", "HEAD", "POST"] },
+            "url": { "type": "string", "pattern": "^https://" }
+          }
+        }
+      }
+    },
+    "when": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["param"],
+      "properties": {
+        "param": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+        "equals": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "script": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "content": { "type": "string", "minLength": 1 },
+        "source": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "run": { "enum": ["create", "boot"] },
+        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 3600 },
+        "when": { "$ref": "#/definitions/when" }
+      }
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "content": { "type": "string" },
+        "source": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "mode": { "type": "string", "pattern": "^[0-7]{3,4}$" },
+        "owner": { "enum": ["lid", "root"] },
+        "write": { "enum": ["create", "boot"] },
+        "if_exists": { "enum": ["replace", "fail"] },
+        "when": { "$ref": "#/definitions/when" }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "transport"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9]{0,11}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "transport": { "enum": ["http", "stdio"] },
+        "url": { "type": "string", "maxLength": 2048 },
+        "headers": { "type": "object", "maxProperties": 20, "additionalProperties": { "type": "string" } },
+        "command": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "env": { "type": "object", "maxProperties": 50, "additionalProperties": { "type": "string" } },
+        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "credential": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+        "when": { "$ref": "#/definitions/when" }
+      }
+    }
+  }
+}

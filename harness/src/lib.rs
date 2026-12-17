@@ -9,8 +9,8 @@
 //!   `trap_on_grow_failure`, and instances, tables and memories at one above what the component
 //!   needs (measured at load); deadlines of 50 ms (`apply`, `on-response`) and 10 s (`command`,
 //!   `refresh`) of wasm time: waits in `http-request` don't count.
-//! - **`http-request`** (only in `command` and `refresh`): https, port 443, a host matching one of
-//!   the type's host patterns (one `*` = one DNS label; lower-case, no trailing dot, not an IP
+//! - **`http-request`** (in `command`, `refresh` and `operation`): https, port 443, a host matching one of
+//!   the type's host patterns (one `*` = one DNS label, `**.` = one or more; lower-case, no trailing dot, not an IP
 //!   literal), resolving to a public address, no forbidden header (amendment 3.3), at most 8 per
 //!   call, a 64 KiB request body, a 1 MiB answer, no redirects followed. The network is a fake
 //!   ([`Net`]). A device code's verification URL must match the patterns too.
@@ -37,14 +37,15 @@ use wasmtime::{
 };
 
 pub mod bindings {
-    wasmtime::component::bindgen!({ path: "../wit", world: "credential-type" });
+    wasmtime::component::bindgen!({ path: "../wit/0.3.0", world: "credential-type" });
 }
 
 pub use bindings::lid::credential_type::host::{HttpReq, HttpResp};
 use bindings::lid::credential_type::{host, types};
 pub use types::{
-    AppliesTo, CommandDef, Delivery, DeviceCode, ErrorKind, Field, FieldKind, OnResponseResult, Refreshed, Request,
-    ResponseMeta, Step, StepError, Stored, TypeMetadata,
+    AppliesTo, CommandDef, Delivery, DeviceCode, ErrorKind, Field, FieldKind, OnResponseResult, OpResult,
+    OperationSpec, PayloadHash, Refreshed, Request, ResponseMeta, SandboxKind, SigningScope, Step, StepError, Stored,
+    TypeMetadata,
 };
 
 pub const MEMORY: usize = 64 << 20;
@@ -174,9 +175,10 @@ pub fn non_public(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether `host` matches one of the type's host patterns (contract amendment 3.1): a full
-/// host name in which a `*` label matches exactly one DNS label (`[a-z0-9-]{1,63}`). The host
-/// must be lower-case, without a trailing dot, and not an IP literal.
+/// Whether `host` matches one of the type's host patterns (contract amendment 3.1; #117 §1.2): a
+/// full host name in which a `*` label matches exactly one DNS label (`[a-z0-9-]{1,63}`), or
+/// that starts with `**.`, matching one or more labels (the rest literal). The host must be
+/// lower-case, without a trailing dot, and not an IP literal.
 pub fn matches_pattern(host: &str, patterns: &[String]) -> bool {
     let label = |l: &str| {
         (1..=63).contains(&l.len())
@@ -187,6 +189,10 @@ pub fn matches_pattern(host: &str, patterns: &[String]) -> bool {
         return false;
     }
     patterns.iter().any(|p| {
+        if let Some(suffix) = p.strip_prefix("**.") {
+            // One or more labels, then the literal rest (at least two literal labels).
+            return host.len() > suffix.len() + 1 && host.ends_with(&format!(".{suffix}"));
+        }
         let (hl, pl): (Vec<&str>, Vec<&str>) = (host.split('.').collect(), p.split('.').collect());
         hl.len() == pl.len() && hl.iter().zip(&pl).all(|(h, p)| *p == "*" || h == p)
     })
@@ -320,6 +326,7 @@ pub struct Harness {
     needs: Needs,
     patterns: Vec<String>,
     headers: Vec<String>,
+    operations: Vec<OperationSpec>,
     ticker: Ticker,
 }
 
@@ -356,12 +363,14 @@ impl Harness {
             },
             patterns: Vec::new(),
             headers: Vec::new(),
+            operations: Vec::new(),
             ticker,
         };
         h.needs = h.probe()?;
         let (meta, _) = h.metadata()?;
         h.patterns = meta.host_patterns.clone();
         h.headers = meta.headers.clone();
+        h.operations = meta.operations.clone();
         Ok(h)
     }
 
@@ -510,6 +519,36 @@ impl Harness {
                 if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
                     bail!("apply set a header value with a line break");
                 }
+            }
+        }
+        Ok((r, store.into_data().trace))
+    }
+
+    /// `operation`: network as in `refresh`; the host's checks on the result (§1.3): values in
+    /// 256 KiB, and for a `sandbox` operation an `expires-at` at most an hour ahead
+    /// (`operation_lifetime`).
+    pub fn operation(
+        &self,
+        net: Net,
+        now: u64,
+        current: &Stored,
+        name: &str,
+        input: &[(String, String)],
+    ) -> CallResult<Result<OpResult, StepError>> {
+        if stored_size(current) + values_size(input) + name.len() > MAX_VALUES {
+            bail!("refused: values over the cap");
+        }
+        let Some(spec) = self.operations.iter().find(|o| o.name == name) else {
+            bail!("unknown_operation");
+        };
+        let (mut store, inst) = self.instantiate(SLOW_DEADLINE_MS, Some(net), now)?;
+        let r = inst.call_operation(&mut store, current, name, &input.to_vec())?;
+        if let Ok(res) = &r {
+            if values_size(&res.values) > MAX_VALUES {
+                bail!("operation result over the cap");
+            }
+            if spec.sandbox && !res.expires_at.is_some_and(|e| e > now && e <= now + 3600) {
+                bail!("operation_lifetime");
             }
         }
         Ok((r, store.into_data().trace))

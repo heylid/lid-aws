@@ -174,6 +174,11 @@ pub fn base64(input: &[u8]) -> String {
     s
 }
 
+/// URL-safe base64 (`-` and `_`) without padding.
+pub fn base64url_nopad(input: &[u8]) -> String {
+    base64(input).trim_end_matches('=').replace('+', "-").replace('/', "_")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +221,8 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
+        assert_eq!(base64url_nopad(b"foob"), "Zm9vYg");
+        assert_eq!(base64url_nopad(&[0xfb, 0xff, 0xfe]), "-__-");
         assert_eq!(
             form_encode(&[("Action", "AssumeRole"), ("RoleArn", "arn:aws:iam::1:role/a b")]),
             "Action=AssumeRole&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fa%20b"

@@ -1,0 +1,139 @@
+name: aws
+title: AWS
+description: >-
+  Signs the agent in to AWS: the AWS CLI, SDKs, Terraform, kubectl to EKS, SSM and ECR work in
+  the sandbox with your credential, which the sandbox never holds. Optionally adds AWS's
+  managed MCP server.
+min_size: null
+instructions: |
+  The AWS CLI, AWS SDKs and Terraform are signed in to AWS in the region `{{params.region}}`
+  (the default; `--region` or `AWS_REGION` changes it). Check with `aws sts get-caller-identity`.
+  The keys in `~/.aws/credentials` are placeholders: Lid signs each request outside the sandbox
+  with the real credential, so do not copy them anywhere or try to read the real ones.
+
+  What works: the `aws` CLI, SDKs (boto3, the Go and JavaScript SDKs, ...) and Terraform's AWS
+  provider; S3 (including `aws s3 cp` and `sync`); `kubectl` to EKS after
+  `aws eks update-kubeconfig --name <cluster> --region <region>` (the token is made for you);
+  SSM Session Manager (`aws ssm start-session`, port forwarding); and Docker or crane against
+  ECR (`docker pull` and `push` work without `docker login` when Docker is installed).
+  That automatic ECR login covers only this account's registry in the region `{{params.region}}`.
+  For another region or account, log in by hand: `aws ecr get-login-password --region <region> |
+  docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`.
+
+  What does not work, by design: presigned URLs (`aws s3 presign`, `aws rds
+  generate-db-auth-token` and other tokens made with the keys on this machine, MSK IAM), and
+  `sts assume-role`, `get-session-token` and `get-federation-token` (and any call that returns
+  credentials), which are refused. If a task needs another role, ask for a credential that
+  assumes that role instead. A request that is refused says why in a `lid_refused` error.
+
+  The AWS MCP Server (only if this attachment turns it on) is a remote server that Lid signs
+  with the credential; it needs no sandbox. Its endpoint is `us-east-1`, and the region
+  `{{params.region}}` goes in each request's `_meta` as `AWS_REGION`, so name another region in
+  a call when you need one. **What this switch lets you do.** With it on, you can run commands
+  and code **inside AWS** as the user's credential, in a place Lid cannot see into. Lid refuses
+  the obvious ways to get new credentials out, and checks every answer before you read it, but
+  it detects only careless leaks: **whatever the IAM policy allows, you can do, and if you try
+  you can send data out by a path Lid does not see.** The user's IAM policy is the limit. Do not
+  try to get credentials out of AWS (`assume-role`, access keys, tokens); Lid refuses the
+  obvious attempts, and the policy below should deny the rest. Do not use
+  `aws___get_presigned_url`: its URL carries the real credential, so Lid refuses the answer; use
+  `aws s3 cp` in the sandbox, which Lid signs.
+
+  The policy the user should apply to the credential's principal, which denies these actions
+  only when they come through the AWS MCP Server (it does not change what the AWS CLI in the
+  sandbox may do). The list is Lid's, not AWS's: the actions Lid knows return or mint
+  credentials, the same list Lid's own test identity carries. AWS may add others, so review it:
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Deny",
+      "Action": [
+        "sts:AssumeRole",
+        "sts:AssumeRoleWithSAML",
+        "sts:AssumeRoleWithWebIdentity",
+        "sts:AssumeRoot",
+        "sts:GetSessionToken",
+        "sts:GetFederationToken",
+        "iam:CreateAccessKey",
+        "iam:CreateLoginProfile",
+        "iam:UpdateLoginProfile",
+        "iam:CreateServiceSpecificCredential",
+        "iam:ResetServiceSpecificCredential",
+        "cognito-identity:GetCredentialsForIdentity",
+        "cognito-identity:GetOpenIdToken",
+        "ecr:GetAuthorizationToken",
+        "ecr-public:GetAuthorizationToken",
+        "codeartifact:GetAuthorizationToken",
+        "s3:CreateSession",
+        "sso:GetRoleCredentials",
+        "redshift:GetClusterCredentials",
+        "redshift:GetClusterCredentialsWithIAM",
+        "ec2-instance-connect:SendSSHPublicKey",
+        "lightsail:GetInstanceAccessDetails",
+        "ssm:StartSession",
+        "ssm:ResumeSession"
+      ],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:CalledViaAWSMCP": "aws-mcp.amazonaws.com"}}
+    }]
+  }
+  ```
+parameters:
+  - name: region
+    title: Default region
+    description: The region the AWS CLI and SDKs use when a command names none (written to ~/.aws/config).
+    scope: instance
+    kind: string
+    required: false
+    default: us-east-1
+    max_length: 32
+    pattern: "[a-z]{2}(-[a-z]+)+-[0-9]{1,2}"
+  - name: mcp
+    title: AWS MCP server
+    description: >-
+      Give the agent AWS's managed AWS MCP Server (documentation search, and AWS API calls and
+      scripts). The agent can run code and API calls inside AWS as your credential. It needs no
+      sandbox: Lid signs each request with your credential.
+    scope: attachment
+    kind: bool
+    default: false
+credentials:
+  - name: aws
+    title: AWS credential
+    description: >-
+      An AWS credential connected in Lid (access keys, a role Lid assumes, or IAM Identity Center
+      sign-in). The agent can do what its IAM permissions allow, so use a role or user with
+      least privilege.
+    accepts:
+      - type: aws
+files:
+  - path: /home/lid/.aws/credentials
+    source: files/aws-credentials
+    mode: "0600"
+    owner: lid
+    write: boot
+  - path: /home/lid/.aws/config
+    source: files/aws-config
+    mode: "0600"
+    owner: lid
+    write: boot
+scripts:
+  - source: scripts/ecr-docker.sh
+    run: boot
+    timeout_s: 120
+mcp:
+  - name: mcp
+    title: AWS MCP Server
+    transport: http
+    url: https://aws-mcp.us-east-1.api.aws/mcp
+    credential: aws
+    meta:
+      AWS_REGION: "{{params.region}}"
+    probe:
+      tool: aws___get_tasks
+      arguments:
+        task_ids: ["lid-probe"]
+    timeout_s: 300
+    when: {param: mcp}
