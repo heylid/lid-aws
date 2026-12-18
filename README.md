@@ -42,10 +42,23 @@ What the IAM identity needs: whatever the agent is to do; for Lid's own Bedrock 
 use the same two), `bedrock:ListFoundationModels` and `bedrock:ListInferenceProfiles`; for
 `role`, the keys' identity needs `sts:AssumeRole` on the role.
 
+## The setup guide
+
+`setup.md` is the extension's setup guide, named by `setup: setup.md` in `lid-extension.yaml`. Lid
+serves it to the person connecting AWS and to Lid's setup agent, which reads it before telling
+the user what to create. It covers where to create the credential, the exact permissions and
+why, what to enter for each setting, and a Failures table that maps an error to its fix. It chooses between access keys, an assumed role and IAM Identity Center, and keeps the
+permissions for models (Bedrock) apart from those for the sandbox (the `aws` integration).
+It is Markdown, at most 16 KiB, with no templates (`{{ ... }}`), and it must keep a `## Failures`
+section. Every step is checked against the provider's current documentation, which the guide
+links; the provider's wording may change, so update the guide when it does.
+`scripts/test-setup-guide.sh` tests these checks, and the validator runs them.
+
 ## How it is laid out
 
 ```
-lid-extension.yaml          the extension: name, title, its credential type and integration
+lid-extension.yaml          the extension: name, title, its setup guide, its credential type and integration
+setup.md                    the setup guide (served to people and to Lid's setup agent)
 integrations/aws.yaml       the `aws` integration (files/, scripts/ecr-docker.sh): what a sandbox gets
 credential-types/aws/       the `aws` type: a Rust crate compiled to a component
 wit/0.3.0/                  lid:credential-type@0.3.0, vendored from lid-credentials (see wit/README.md)

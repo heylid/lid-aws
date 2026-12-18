@@ -16,6 +16,9 @@ binds it.
   and URL parsing), `sts.rs`, `sso.rs` (IAM Identity Center), `state.rs` (the opaque state),
   `redact.rs`, `xml.rs`, `net.rs` (the `Host` trait the logic is written against), `util.rs`.
   `tests/`: AWS's SigV4 vectors.
+- `setup.md`: the setup guide (`setup:` in `lid-extension.yaml`; at most 16 KiB, no templates, a
+  `## Failures` section). Keep it true to the type's modes and fields and to what the sandbox
+  refuses; `scripts/validate.py` checks its shape and `scripts/test-setup-guide.sh` tests that.
 - `wit/0.3.0/`: vendored from lid-credentials; never edit here (see `wit/README.md`).
 - `integrations/aws.yaml`, `files/`, `scripts/ecr-docker.sh`: the `aws` integration (format in
   lid-system-docs `docs/extensions.md`; `scripts/validate.py` checks it against `schemas/`).
