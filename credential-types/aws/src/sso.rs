@@ -93,6 +93,49 @@ fn oauth_error(r: &HttpResp) -> (String, String) {
     (code, desc)
 }
 
+/// The exception name in an AWS error type, without what may prefix or follow it: a namespace
+/// (`com.amazonaws.sso#ThrottlingException`) or a `:…` suffix (the `x-amzn-errortype` header's).
+fn errortype_name(v: &str) -> &str {
+    let v = v.split(':').next().unwrap_or("");
+    let v = v.rsplit('#').next().unwrap_or(v);
+    v.rsplit('.').next().unwrap_or(v)
+}
+
+/// Whether an answer is throttling or a timeout, which retrying may pass even on the refresh
+/// grant: AWS documents `slow_down` and `ThrottlingException` at 400 and
+/// `RequestTimeoutException` at 408 there, and 429 anywhere. The name may be the body's `error`,
+/// the `x-amzn-errortype` header (the ones `oauth_error` doesn't map show no code in the
+/// message), or a body's `__type`.
+fn throttled(r: &HttpResp) -> bool {
+    const NAMES: [&str; 4] = [
+        "ThrottlingException",
+        "SlowDownException",
+        "TooManyRequestsException",
+        "RequestTimeoutException",
+    ];
+    if matches!(r.status, 408 | 429) {
+        return true;
+    }
+    let code = oauth_error(r).0;
+    if code == "slow_down" || NAMES.contains(&errortype_name(&code)) {
+        return true;
+    }
+    if let Some(h) = r.header("x-amzn-errortype")
+        && NAMES.contains(&errortype_name(h))
+    {
+        return true;
+    }
+    #[derive(Deserialize)]
+    struct T {
+        #[serde(rename = "__type")]
+        ty: Option<String>,
+    }
+    serde_json::from_slice::<T>(&r.body)
+        .ok()
+        .and_then(|t| t.ty)
+        .is_some_and(|v| NAMES.contains(&errortype_name(&v)))
+}
+
 /// `input` names what the user gave that this call sends (the start URL; the account and role),
 /// if any: AWS's `invalid_request` or 404 on such a call is a refusal of it (a choice: it could
 /// also be the type's own request, but the user can only change their input).
@@ -324,13 +367,24 @@ pub fn refresh_token<H: Host>(
     let r = post_json(h, red, WHAT, region, "/token", body)?;
     if r.status != 200 {
         // The request carries only what was stored at sign-in (the client and the refresh token),
-        // so a 4xx that isn't throttling can't be fixed by retrying, whatever its code (AWS
-        // answers `400 invalid_request` once the sign-in has ended): sign in again, as the AWS
-        // CLI does. 429 and 5xx stay transient. Same message, same redaction.
-        return Err(match failure(red, WHAT, &r, None) {
-            Fail::Other(m) if (400..500).contains(&r.status) && !transient(r.status) => Fail::Auth(m),
-            f => f,
-        });
+        // so a non-transient 4xx can't be fixed by retrying, whatever its code (AWS answers
+        // `400 invalid_request` once the sign-in has ended): sign in again. Throttling and
+        // timeouts stay transient (`throttled`): AWS answers them at 400/408 on this grant, they
+        // may pass, they are per Identity Center instance, and `needs-reauth` is sticky. 429 and
+        // 5xx stay transient too. Same message, same redaction.
+        let fail = failure(red, WHAT, &r, None);
+        let fail = if throttled(&r) {
+            match fail {
+                Fail::Auth(m) | Fail::Refused(m) => Fail::Other(m),
+                f => f,
+            }
+        } else {
+            match fail {
+                Fail::Other(m) if (400..500).contains(&r.status) && !transient(r.status) => Fail::Auth(m),
+                f => f,
+            }
+        };
+        return Err(fail);
     }
     tokens(h.now(), WHAT, &r, Some(refresh))
 }
