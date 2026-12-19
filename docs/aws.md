@@ -96,7 +96,9 @@ endpoint, whose session tokens are valid in every region, opt-in ones included (
   refresh token, or an expired client → `needs-reauth`); then the role's credentials → `new`.
 - AWS refusing the credential (an STS 4xx other than those below; for IAM Identity Center
   `invalid_grant`, `expired_token`, `invalid_client`, `unauthorized_client`, `access_denied`,
-  401, 403) → `needs-reauth` with the reason.
+  401, 403; for the refresh-token grant, any 4xx but 429, whatever its code or body, e.g.
+  `400 invalid_request` once the sign-in has ended: it sends only what was stored, so retrying
+  can't help, and the AWS CLI too asks to log in again) → `needs-reauth` with the reason.
 - Anything that may pass → `failed` with the reason, and a log line: the network, a redirect,
   5xx, throttling (`Throttling`, `ThrottlingException`, `RequestLimitExceeded`, 429), a clock
   off (`RequestExpired`, `RequestTimeTooSkewed`, `SignatureDoesNotMatch` saying the signature

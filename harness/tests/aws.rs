@@ -1605,6 +1605,85 @@ fn refresh_sso_refused_needs_reauth() {
     assert!(matches!(r, Refreshed::NeedsReauth(_)) && t.requests.is_empty());
 }
 
+/// The answer to the refresh-token grant, with a raw body.
+fn refresh_answer(status: u16, body: &str) -> Net {
+    let body = body.to_string();
+    net(vec![route(
+        "https://oidc.eu-west-1.amazonaws.com/token",
+        "\"grantType\":\"refresh_token\"",
+        move || {
+            Ok(HttpResp {
+                status,
+                headers: vec![],
+                body: body.clone().into_bytes(),
+            })
+        },
+    )])
+}
+
+#[test]
+fn refresh_sso_token_4xx_needs_reauth() {
+    // What AWS answered in production once the sign-in had ended (heylid/lid-credentials#41).
+    let n = refresh_answer(
+        400,
+        r#"{"error":"invalid_request","error_description":"Invalid request"}"#,
+    );
+    let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+    let Refreshed::NeedsReauth(m) = &r else { panic!("{r:?}") };
+    assert!(m.contains("invalid_request") && m.contains("400"), "{m}");
+    assert!(m.contains("Invalid request"), "AWS's description is kept: {m}");
+    assert_eq!(t.requests.len(), 1, "no role credentials without a token");
+    assert!(!t.logs.iter().any(|l| l.contains("refresh failed")));
+    assert_trace_clean(&t);
+    // No body, an unknown code, an unparsable body, other 4xx: sign in again too.
+    for (status, body) in [
+        (400, ""),
+        (400, r#"{"error":"something_new","error_description":"x"}"#),
+        (400, "<html>bad request</html>"),
+        (404, ""),
+        (409, r#"{"message":"conflict"}"#),
+    ] {
+        let n = refresh_answer(status, body);
+        let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+        assert!(
+            matches!(&r, Refreshed::NeedsReauth(m) if m.contains(&status.to_string())),
+            "{status} {body}: {r:?}"
+        );
+        assert_trace_clean(&t);
+    }
+    // The redaction is unchanged: AWS echoing what was sent never reaches the message.
+    let echo = format!(
+        r#"{{"error":"invalid_request","error_description":"bad {REFRESH_TOKEN} {CLIENT_SECRET} {ACCESS_TOKEN}"}}"#
+    );
+    let (r, t) = harness()
+        .refresh(refresh_answer(400, &echo), NOW, &sso_stored(NOW + 100, NOW + 30))
+        .unwrap();
+    let Refreshed::NeedsReauth(m) = &r else { panic!("{r:?}") };
+    assert!(m.contains("[redacted]"), "{m}");
+    assert_clean(m);
+    assert_trace_clean(&t);
+}
+
+#[test]
+fn refresh_sso_token_throttled_or_5xx_stays_transient() {
+    for (status, body) in [
+        (429, r#"{"error":"slow_down","error_description":"Rate exceeded"}"#),
+        (429, ""),
+        (500, r#"{"error":"invalid_request","error_description":"x"}"#),
+        (503, ""),
+        (503, r#"{"error":"invalid_grant","error_description":"x"}"#),
+    ] {
+        let n = refresh_answer(status, body);
+        let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+        assert!(
+            matches!(&r, Refreshed::Failed(m) if m.contains(&status.to_string())),
+            "{status} {body}: {r:?}"
+        );
+        assert!(t.logs.iter().any(|l| l.contains("refresh failed")));
+        assert_trace_clean(&t);
+    }
+}
+
 #[test]
 fn sign_in_again_restarts_from_the_stored_settings() {
     let n = net(vec![

@@ -323,7 +323,14 @@ pub fn refresh_token<H: Host>(
     });
     let r = post_json(h, red, WHAT, region, "/token", body)?;
     if r.status != 200 {
-        return Err(failure(red, WHAT, &r, None));
+        // The request carries only what was stored at sign-in (the client and the refresh token),
+        // so a 4xx that isn't throttling can't be fixed by retrying, whatever its code (AWS
+        // answers `400 invalid_request` once the sign-in has ended): sign in again, as the AWS
+        // CLI does. 429 and 5xx stay transient. Same message, same redaction.
+        return Err(match failure(red, WHAT, &r, None) {
+            Fail::Other(m) if (400..500).contains(&r.status) && !transient(r.status) => Fail::Auth(m),
+            f => f,
+        });
     }
     tokens(h.now(), WHAT, &r, Some(refresh))
 }
