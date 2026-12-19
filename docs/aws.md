@@ -96,7 +96,13 @@ endpoint, whose session tokens are valid in every region, opt-in ones included (
   refresh token, or an expired client → `needs-reauth`); then the role's credentials → `new`.
 - AWS refusing the credential (an STS 4xx other than those below; for IAM Identity Center
   `invalid_grant`, `expired_token`, `invalid_client`, `unauthorized_client`, `access_denied`,
-  401, 403) → `needs-reauth` with the reason.
+  401, 403; for the refresh-token grant, any 4xx but the transient ones — 429, 408, `slow_down`,
+  and `ThrottlingException`, `SlowDownException`, `TooManyRequestsException`,
+  `RequestTimeoutException` (and `Throttling`, `RequestLimitExceeded`, `RequestTimeout`,
+  `SlowDown`) as the error type — whatever its code or body, e.g.
+  `400 invalid_request` once the sign-in has ended: it sends only what was stored, so retrying
+  can't help) → `needs-reauth` with the reason, and a `refresh needs sign-in: …` log line with
+  it (the host keeps no reason of its own).
 - Anything that may pass → `failed` with the reason, and a log line: the network, a redirect,
   5xx, throttling (`Throttling`, `ThrottlingException`, `RequestLimitExceeded`, 429), a clock
   off (`RequestExpired`, `RequestTimeTooSkewed`, `SignatureDoesNotMatch` saying the signature
@@ -167,5 +173,5 @@ Not called (`on-response: false`); the export answers `allow`.
   token, client secret, device code, tokens; also base64 padded or not, standard or URL-safe,
   and URL-encoded with upper- or lower-case escapes) replaced by
   `[redacted]`. The host redacts again and caps at 500 characters.
-- Log lines (status codes, refresh failures) are redacted the same way.
+- Log lines (status codes, refresh failures, needs-sign-in reasons) are redacted the same way.
 - Requests per call: at most 3 (the host allows 8).

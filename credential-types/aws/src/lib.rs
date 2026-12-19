@@ -477,7 +477,14 @@ pub fn refresh<H: Host>(h: &mut H, current: &Stored) -> Refreshed {
             }
             Refreshed::New(s)
         }
-        Err(Fail::Auth(m) | Fail::Refused(m)) => Refreshed::NeedsReauth(m),
+        Err(Fail::Auth(m) | Fail::Refused(m)) => {
+            // The host keeps no reason with its `needs_reauth`, so log it (redacted, like the
+            // `failed` arm's): if a change to the refresh request made AWS answer 4xx to every
+            // SSO credential, the code in this line is what diagnoses it.
+            let m = red.clean(&m, 500);
+            h.log(&format!("refresh needs sign-in: {m}"));
+            Refreshed::NeedsReauth(m)
+        }
         Err(Fail::Other(m)) => {
             // Transient: the host keeps the stored credential and retries with backoff; `apply`
             // refuses once the keys expire.

@@ -1605,6 +1605,180 @@ fn refresh_sso_refused_needs_reauth() {
     assert!(matches!(r, Refreshed::NeedsReauth(_)) && t.requests.is_empty());
 }
 
+/// The answer to the refresh-token grant, with a raw body.
+fn refresh_answer(status: u16, body: &str) -> Net {
+    refresh_reply(status, vec![], body)
+}
+
+/// The answer to the refresh-token grant, with a raw body and headers.
+fn refresh_reply(status: u16, headers: Vec<(String, String)>, body: &str) -> Net {
+    let body = body.to_string();
+    net(vec![route(
+        "https://oidc.eu-west-1.amazonaws.com/token",
+        "\"grantType\":\"refresh_token\"",
+        move || {
+            Ok(HttpResp {
+                status,
+                headers: headers.clone(),
+                body: body.clone().into_bytes(),
+            })
+        },
+    )])
+}
+
+#[test]
+fn refresh_sso_token_4xx_needs_reauth() {
+    // What AWS answered in production once the sign-in had ended (heylid/lid-credentials#41).
+    let n = refresh_answer(
+        400,
+        r#"{"error":"invalid_request","error_description":"Invalid request"}"#,
+    );
+    let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+    let Refreshed::NeedsReauth(m) = &r else { panic!("{r:?}") };
+    assert!(m.contains("invalid_request") && m.contains("400"), "{m}");
+    assert!(m.contains("Invalid request"), "AWS's description is kept: {m}");
+    assert_eq!(t.requests.len(), 1, "no role credentials without a token");
+    // The host keeps no reason with its `needs_reauth`, so the type logs it (redacted): this
+    // line is what diagnoses a refresh that starts answering 4xx to everyone.
+    assert!(
+        t.logs
+            .iter()
+            .any(|l| l.contains("refresh needs sign-in") && l.contains("invalid_request")),
+        "{:?}",
+        t.logs
+    );
+    assert_trace_clean(&t);
+    // No body, an unknown code, an unparsable body, other 4xx: sign in again too.
+    for (status, body) in [
+        (400, ""),
+        (400, r#"{"error":"something_new","error_description":"x"}"#),
+        (400, "<html>bad request</html>"),
+        (404, ""),
+        (409, r#"{"message":"conflict"}"#),
+    ] {
+        let n = refresh_answer(status, body);
+        let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+        assert!(
+            matches!(&r, Refreshed::NeedsReauth(m) if m.contains(&status.to_string())),
+            "{status} {body}: {r:?}"
+        );
+        assert!(
+            t.logs.iter().any(|l| l.contains("refresh needs sign-in")),
+            "{status} {body}: {:?}",
+            t.logs
+        );
+        assert_trace_clean(&t);
+    }
+    // The redaction is unchanged: AWS echoing what was sent never reaches the message.
+    let echo = format!(
+        r#"{{"error":"invalid_request","error_description":"bad {REFRESH_TOKEN} {CLIENT_SECRET} {ACCESS_TOKEN}"}}"#
+    );
+    let (r, t) = harness()
+        .refresh(refresh_answer(400, &echo), NOW, &sso_stored(NOW + 100, NOW + 30))
+        .unwrap();
+    let Refreshed::NeedsReauth(m) = &r else { panic!("{r:?}") };
+    assert!(m.contains("[redacted]"), "{m}");
+    assert_clean(m);
+    let line = t
+        .logs
+        .iter()
+        .find(|l| l.contains("refresh needs sign-in"))
+        .expect("the needs-sign-in line is logged");
+    assert!(
+        line.contains("[redacted]") && line.contains("invalid_request"),
+        "{line}"
+    );
+    assert_clean(line);
+    assert_trace_clean(&t);
+}
+
+#[test]
+fn refresh_sso_token_throttled_or_5xx_stays_transient() {
+    // AWS documents throttling and timeouts on this grant as 4xx (`slow_down` and
+    // `ThrottlingException` at 400, `RequestTimeoutException` at 408): retrying may pass, so
+    // they stay `Failed` however the name arrives — body `error`, `x-amzn-errortype` header, or
+    // body `__type`, plain, namespaced, or with a `:` suffix.
+    let err = |v: &str| vec![("x-amzn-errortype".to_string(), v.to_string())];
+    for (status, headers, body) in [
+        (
+            429,
+            vec![],
+            r#"{"error":"slow_down","error_description":"Rate exceeded"}"#,
+        ),
+        (429, vec![], ""),
+        (
+            400,
+            vec![],
+            r#"{"error":"slow_down","error_description":"Rate exceeded"}"#,
+        ),
+        (400, err("ThrottlingException"), r#"{"message":"Rate exceeded"}"#),
+        (400, err("SlowDownException"), r#"{"message":"Rate exceeded"}"#),
+        (400, err("TooManyRequestsException:http://internal.example/"), ""),
+        (
+            400,
+            vec![],
+            r#"{"__type":"ThrottlingException","message":"Rate exceeded"}"#,
+        ),
+        (
+            400,
+            vec![],
+            r#"{"__type":"com.amazonaws.sso#TooManyRequestsException","message":"Rate exceeded"}"#,
+        ),
+        (
+            400,
+            vec![],
+            r#"{"__type":"RequestTimeoutException","message":"timed out"}"#,
+        ),
+        (408, vec![], ""),
+        (408, err("RequestTimeoutException"), ""),
+        // Even where the generic classification would call these `Auth` — 408 by its
+        // `invalid_grant` code, 403 by its status — throttling/timeout keeps them `Failed`
+        // (the downgrade arm in `refresh_token`).
+        (408, vec![], r#"{"error":"invalid_grant","error_description":"x"}"#),
+        (403, err("ThrottlingException"), r#"{"message":"Rate exceeded"}"#),
+        // The STS/botocore spellings count too.
+        (400, err("Throttling"), r#"{"message":"Rate exceeded"}"#),
+        (
+            400,
+            vec![],
+            r#"{"__type":"RequestLimitExceeded","message":"Rate exceeded"}"#,
+        ),
+        (400, vec![], r#"{"__type":"SlowDown","message":"Rate exceeded"}"#),
+        (500, vec![], r#"{"error":"invalid_request","error_description":"x"}"#),
+        (503, vec![], ""),
+        (503, vec![], r#"{"error":"invalid_grant","error_description":"x"}"#),
+    ] {
+        let n = refresh_reply(status, headers, body);
+        let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+        assert!(
+            matches!(&r, Refreshed::Failed(m) if m.contains(&status.to_string())),
+            "{status} {body}: {r:?}"
+        );
+        assert!(t.logs.iter().any(|l| l.contains("refresh failed")), "{status} {body}");
+        assert!(
+            !t.logs.iter().any(|l| l.contains("refresh needs sign-in")),
+            "{status} {body}"
+        );
+        assert_trace_clean(&t);
+    }
+    // A header-only `ThrottlingException` names itself (via `oauth_error`'s header map) in the
+    // message and the log line, not a bare `(400)`.
+    let n = refresh_reply(400, err("ThrottlingException"), r#"{"message":"Rate exceeded"}"#);
+    let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+    assert!(
+        matches!(&r, Refreshed::Failed(m) if m.contains("throttling") && m.contains("Rate exceeded")),
+        "{r:?}"
+    );
+    assert!(
+        t.logs
+            .iter()
+            .any(|l| l.contains("refresh failed") && l.contains("throttling")),
+        "{:?}",
+        t.logs
+    );
+    assert_trace_clean(&t);
+}
+
 #[test]
 fn sign_in_again_restarts_from_the_stored_settings() {
     let n = net(vec![

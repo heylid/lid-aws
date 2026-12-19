@@ -74,7 +74,9 @@ fn oauth_error(r: &HttpResp) -> (String, String) {
     let from_header = r.header("x-amzn-errortype").map(|t| {
         match t.split(':').next().unwrap_or("") {
             "AuthorizationPendingException" => "authorization_pending",
-            "SlowDownException" => "slow_down",
+            "SlowDownException" | "SlowDown" => "slow_down",
+            "ThrottlingException" | "TooManyRequestsException" | "Throttling" | "RequestLimitExceeded" => "throttling",
+            "RequestTimeoutException" | "RequestTimeout" => "request_timeout",
             "ExpiredTokenException" => "expired_token",
             "AccessDeniedException" => "access_denied",
             "InvalidGrantException" => "invalid_grant",
@@ -91,6 +93,55 @@ fn oauth_error(r: &HttpResp) -> (String, String) {
         .unwrap_or_default();
     let desc = e.and_then(|e| e.error_description.or(e.message)).unwrap_or_default();
     (code, desc)
+}
+
+/// The exception name in an AWS error type, without what may prefix or follow it: a namespace
+/// (`com.amazonaws.sso#ThrottlingException`) or a `:…` suffix (the `x-amzn-errortype` header's).
+fn errortype_name(v: &str) -> &str {
+    let v = v.split(':').next().unwrap_or("");
+    let v = v.rsplit('#').next().unwrap_or(v);
+    v.rsplit('.').next().unwrap_or(v)
+}
+
+/// Whether an answer is throttling or a timeout, which retrying may pass even on the refresh
+/// grant: AWS documents `slow_down` and `ThrottlingException` at 400 and
+/// `RequestTimeoutException` at 408 there, and 429 anywhere. The name may be the body's `error`,
+/// the `x-amzn-errortype` header (the ones `oauth_error` doesn't map show no code in the
+/// message), or a body's `__type`.
+fn throttled(r: &HttpResp) -> bool {
+    const NAMES: [&str; 8] = [
+        "ThrottlingException",
+        "SlowDownException",
+        "TooManyRequestsException",
+        "RequestTimeoutException",
+        // The spellings `sts.rs` treats as throttling, and botocore's timeout/slow-down names:
+        // this endpoint is restJson and documents only the four above, but defence in depth.
+        "Throttling",
+        "RequestLimitExceeded",
+        "RequestTimeout",
+        "SlowDown",
+    ];
+    if matches!(r.status, 408 | 429) {
+        return true;
+    }
+    let code = oauth_error(r).0;
+    if code == "slow_down" || NAMES.contains(&errortype_name(&code)) {
+        return true;
+    }
+    if let Some(h) = r.header("x-amzn-errortype")
+        && NAMES.contains(&errortype_name(h))
+    {
+        return true;
+    }
+    #[derive(Deserialize)]
+    struct T {
+        #[serde(rename = "__type")]
+        ty: Option<String>,
+    }
+    serde_json::from_slice::<T>(&r.body)
+        .ok()
+        .and_then(|t| t.ty)
+        .is_some_and(|v| NAMES.contains(&errortype_name(&v)))
 }
 
 /// `input` names what the user gave that this call sends (the start URL; the account and role),
@@ -323,7 +374,25 @@ pub fn refresh_token<H: Host>(
     });
     let r = post_json(h, red, WHAT, region, "/token", body)?;
     if r.status != 200 {
-        return Err(failure(red, WHAT, &r, None));
+        // The request carries only what was stored at sign-in (the client and the refresh token),
+        // so a non-transient 4xx can't be fixed by retrying, whatever its code (AWS answers
+        // `400 invalid_request` once the sign-in has ended): sign in again. Throttling and
+        // timeouts stay transient (`throttled`): AWS answers them at 400/408 on this grant, they
+        // may pass, they are per Identity Center instance, and `needs-reauth` is sticky. 429 and
+        // 5xx stay transient too. Same message, same redaction.
+        let fail = failure(red, WHAT, &r, None);
+        let fail = if throttled(&r) {
+            match fail {
+                Fail::Auth(m) | Fail::Refused(m) => Fail::Other(m),
+                f => f,
+            }
+        } else {
+            match fail {
+                Fail::Other(m) if (400..500).contains(&r.status) && !transient(r.status) => Fail::Auth(m),
+                f => f,
+            }
+        };
+        return Err(fail);
     }
     tokens(h.now(), WHAT, &r, Some(refresh))
 }
