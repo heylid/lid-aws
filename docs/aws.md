@@ -98,7 +98,8 @@ endpoint, whose session tokens are valid in every region, opt-in ones included (
   `invalid_grant`, `expired_token`, `invalid_client`, `unauthorized_client`, `access_denied`,
   401, 403; for the refresh-token grant, any 4xx but the transient ones — 429, 408, `slow_down`,
   and `ThrottlingException`, `SlowDownException`, `TooManyRequestsException`,
-  `RequestTimeoutException` as the error type — whatever its code or body, e.g.
+  `RequestTimeoutException` (and `Throttling`, `RequestLimitExceeded`, `RequestTimeout`,
+  `SlowDown`) as the error type — whatever its code or body, e.g.
   `400 invalid_request` once the sign-in has ended: it sends only what was stored, so retrying
   can't help) → `needs-reauth` with the reason, and a `refresh needs sign-in: …` log line with
   it (the host keeps no reason of its own).

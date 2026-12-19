@@ -74,7 +74,9 @@ fn oauth_error(r: &HttpResp) -> (String, String) {
     let from_header = r.header("x-amzn-errortype").map(|t| {
         match t.split(':').next().unwrap_or("") {
             "AuthorizationPendingException" => "authorization_pending",
-            "SlowDownException" => "slow_down",
+            "SlowDownException" | "SlowDown" => "slow_down",
+            "ThrottlingException" | "TooManyRequestsException" | "Throttling" | "RequestLimitExceeded" => "throttling",
+            "RequestTimeoutException" | "RequestTimeout" => "request_timeout",
             "ExpiredTokenException" => "expired_token",
             "AccessDeniedException" => "access_denied",
             "InvalidGrantException" => "invalid_grant",
@@ -107,11 +109,17 @@ fn errortype_name(v: &str) -> &str {
 /// the `x-amzn-errortype` header (the ones `oauth_error` doesn't map show no code in the
 /// message), or a body's `__type`.
 fn throttled(r: &HttpResp) -> bool {
-    const NAMES: [&str; 4] = [
+    const NAMES: [&str; 8] = [
         "ThrottlingException",
         "SlowDownException",
         "TooManyRequestsException",
         "RequestTimeoutException",
+        // The spellings `sts.rs` treats as throttling, and botocore's timeout/slow-down names:
+        // this endpoint is restJson and documents only the four above, but defence in depth.
+        "Throttling",
+        "RequestLimitExceeded",
+        "RequestTimeout",
+        "SlowDown",
     ];
     if matches!(r.status, 408 | 429) {
         return true;

@@ -1731,6 +1731,19 @@ fn refresh_sso_token_throttled_or_5xx_stays_transient() {
         ),
         (408, vec![], ""),
         (408, err("RequestTimeoutException"), ""),
+        // Even where the generic classification would call these `Auth` — 408 by its
+        // `invalid_grant` code, 403 by its status — throttling/timeout keeps them `Failed`
+        // (the downgrade arm in `refresh_token`).
+        (408, vec![], r#"{"error":"invalid_grant","error_description":"x"}"#),
+        (403, err("ThrottlingException"), r#"{"message":"Rate exceeded"}"#),
+        // The STS/botocore spellings count too.
+        (400, err("Throttling"), r#"{"message":"Rate exceeded"}"#),
+        (
+            400,
+            vec![],
+            r#"{"__type":"RequestLimitExceeded","message":"Rate exceeded"}"#,
+        ),
+        (400, vec![], r#"{"__type":"SlowDown","message":"Rate exceeded"}"#),
         (500, vec![], r#"{"error":"invalid_request","error_description":"x"}"#),
         (503, vec![], ""),
         (503, vec![], r#"{"error":"invalid_grant","error_description":"x"}"#),
@@ -1748,6 +1761,22 @@ fn refresh_sso_token_throttled_or_5xx_stays_transient() {
         );
         assert_trace_clean(&t);
     }
+    // A header-only `ThrottlingException` names itself (via `oauth_error`'s header map) in the
+    // message and the log line, not a bare `(400)`.
+    let n = refresh_reply(400, err("ThrottlingException"), r#"{"message":"Rate exceeded"}"#);
+    let (r, t) = harness().refresh(n, NOW, &sso_stored(NOW + 100, NOW + 30)).unwrap();
+    assert!(
+        matches!(&r, Refreshed::Failed(m) if m.contains("throttling") && m.contains("Rate exceeded")),
+        "{r:?}"
+    );
+    assert!(
+        t.logs
+            .iter()
+            .any(|l| l.contains("refresh failed") && l.contains("throttling")),
+        "{:?}",
+        t.logs
+    );
+    assert_trace_clean(&t);
 }
 
 #[test]
