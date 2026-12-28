@@ -14,8 +14,12 @@ instructions: |
   What works: the `aws` CLI, SDKs (boto3, the Go and JavaScript SDKs, ...) and Terraform's AWS
   provider; S3 (including `aws s3 cp` and `sync`); `kubectl` to EKS after
   `aws eks update-kubeconfig --name <cluster> --region <region>` (the token is made for you);
-  SSM Session Manager (`aws ssm start-session`, port forwarding); and Docker or crane against
+  SSM Session Manager (`aws ssm start-session`, port forwarding) and Docker or crane against
   ECR (`docker pull` and `push` work without `docker login` when Docker is installed).
+  For SSM, the credential's principal must also allow `ssmmessages:OpenDataChannel` on
+  `arn:aws:ssm:*:*:session/*` (AWS requires the signed data-channel open from 2027-05-28);
+  inside a Lid sandbox nothing needs installing or updating for signing — Lid signs with
+  the real credential, and the image's Session Manager plugin is current (≥1.2.764.0).
   That automatic ECR login covers only this account's registry in the region `{{params.region}}`.
   For another region or account, log in by hand: `aws ecr get-login-password --region <region> |
   docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`.
