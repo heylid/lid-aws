@@ -5,7 +5,10 @@ region you select — an EventBridge connection, API destination, rule and
 target in your AWS account, using that instance's AWS credential. From then
 on every CloudWatch alarm state change in those regions (to `OK`, `ALARM`
 or `INSUFFICIENT_DATA`) is delivered to Lid as an `aws.cloudwatch_alarm`
-event your handlers can subscribe to. Nothing is created when you merely
+event your handlers can subscribe to. EventBridge delivery is at-least-once,
+so Lid dedupes redeliveries on the event envelope `id` (declared as
+`delivery_id_field: id` in `hooks/aws.yaml`): the same alarm event delivered
+twice fires your handler once. Nothing is created when you merely
 save the instance: installation is the explicit Install action on the
 instance's Webhooks page, and Uninstall removes exactly what was created.
 

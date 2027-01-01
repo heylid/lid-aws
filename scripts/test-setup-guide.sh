@@ -66,4 +66,13 @@ expect no-failures "no '## Failures' section"
 fresh; printf '\xff\xfe' >> "$tmp/r/setup.md"
 expect not-utf8 "not UTF-8"
 
+# Dedup declaration (epic 230, IN5): aws.cloudwatch_alarm must name the
+# EventBridge envelope `id` as its delivery-id source, or lid-hooks cannot
+# dedupe EventBridge's at-least-once redeliveries.
+fresh; sed -i '/delivery_id_field:/d' "$tmp/r/hooks/aws.yaml"
+expect no-delivery-id "delivery_id_header or delivery_id_field"
+
+fresh; sed -i 's/delivery_id_field: id/delivery_id_field: nope/' "$tmp/r/hooks/aws.yaml"
+expect bad-delivery-id-field "is not a declared schema property"
+
 echo "setup guide tests passed"

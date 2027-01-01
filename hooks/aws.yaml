@@ -158,6 +158,10 @@ types:
                   examples: ["CPU above 80% for 5 minutes"]
     delivery:
       mode: direct
+      # Dedup (IN5): EventBridge delivery is at-least-once and carries no
+      # delivery-id header, so the receiver dedupes redeliveries on the
+      # envelope `id` (lid-hooks `delivery_id` reads this declared field).
+      delivery_id_field: id
       match:
         # EventBridge carries the kind in the payload, not a header (IN7).
         payload_field: detail-type

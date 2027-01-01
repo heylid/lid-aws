@@ -157,6 +157,27 @@ for rel in ext.get("hooks", []):
             errors.append(f"{rel}: type {tname!r} delivery.mode must be direct or wasm")
         if delivery.get("mode") == "direct" and not (delivery.get("match") or {}).get("value"):
             errors.append(f"{rel}: type {tname!r} direct delivery needs a match value")
+        # Dedup (IN5): a direct type needs a declared delivery-id source, or
+        # lid-hooks cannot recognise provider retries (e.g. EventBridge's
+        # at-least-once redelivery) — for aws.cloudwatch_alarm that is the
+        # envelope `id` via delivery_id_field.
+        if delivery.get("mode") == "direct" and not (
+            delivery.get("delivery_id_header") or delivery.get("delivery_id_field")
+        ):
+            errors.append(
+                f"{rel}: type {tname!r} direct delivery needs a delivery_id_header or delivery_id_field (dedup)"
+            )
+        for _did_key in ("delivery_id_header", "delivery_id_field"):
+            _did = delivery.get(_did_key)
+            if _did is not None and (not isinstance(_did, str) or not _did.strip()):
+                errors.append(f"{rel}: type {tname!r} delivery.{_did_key} must be a non-empty string")
+        _did_field = delivery.get("delivery_id_field")
+        if isinstance(_did_field, str) and "." not in _did_field:
+            _props = ((t.get("schema") or {}).get("properties") or {})
+            if _props and _did_field not in _props:
+                errors.append(
+                    f"{rel}: type {tname!r} delivery_id_field {_did_field!r} is not a declared schema property"
+                )
 
 # The setup guide (epic heylid/lid-system-docs#139, contract section 4): a Markdown file in this
 # repository, at most 16 KiB, no templates.
