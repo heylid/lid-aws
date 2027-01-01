@@ -142,6 +142,24 @@ role, connect a credential that assumes that role.
 
 Docker's automatic ECR login covers only this account's registry in the default Region.
 
+## Permissions for CloudWatch alarm webhooks (the `aws` integration)
+
+Installing the `aws.cloudwatch_alarm` webhook on an instance creates, per selected region
+(the instance's `regions` parameter), an EventBridge connection, API destination, rule and
+target as this credential. It needs, in each region: `events:CreateConnection`,
+`events:DeleteConnection`, `events:CreateApiDestination`, `events:DescribeApiDestination`,
+`events:DeleteApiDestination`, `events:PutRule`, `events:DescribeRule`, `events:DeleteRule`,
+`events:PutTargets` and `events:RemoveTargets` (resource `"*"` is the simple form; several
+create actions take no resource ARN), plus `ec2:DescribeRegions` on `"*"` so the region
+picker can list the account's enabled regions. The full guide — including the manual
+endpoint alternative, where you create the same EventBridge resources yourself against a
+Lid manual endpoint instead — is the hooks guide in this repository (`docs/hooks.md`),
+summarised on the instance's Webhooks page.
+
+With an IAM Identity Center (`sso`) credential the picker offers only that credential's
+configured region: one region per SSO credential. For alarms in other regions connect a
+separate `keys` or `role` credential for the webhook (or use a manual endpoint per region).
+
 ## Failures
 
 | What you see | Cause and fix |
@@ -155,6 +173,9 @@ Docker's automatic ECR login covers only this account's registry in the default 
 | A model call is refused because the model can't be invoked on demand and needs an inference profile | Use the inference profile id (for example with a `us.`, `eu.` or `global.` prefix) as the model. |
 | `lid_refused` in the sandbox | A call Lid never signs (see above). Use a credential for the other role, or another approach. |
 | A request to another Region or account's ECR needs login | Do it by hand: `aws ecr get-login-password --region <region> \| docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`. |
+| Webhook install fails with `permission_denied` (`AccessDeniedException`) | The credential lacks an EventBridge action above in that Region (or `ec2:DescribeRegions`). Add it, or use a manual endpoint in that Region. |
+| The alarm region picker shows only one Region | An SSO credential: only its configured Region is operable. Use a `keys`/`role` credential (or manual endpoints) for other Regions. |
+| A manual alarm endpoint stays `pending` | No delivery yet, or the connection's `X-Lid-Secret` API-key header name/value differs from what Lid showed. Re-check them in that Region. |
 
 MCP source: [Understanding IAM for managed AWS MCP servers](https://aws.amazon.com/blogs/security/understanding-iam-for-managed-aws-mcp-servers).
 Error codes are AWS's. Rows without a code describe a symptom.

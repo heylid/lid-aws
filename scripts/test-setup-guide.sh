@@ -16,8 +16,10 @@ fresh() {
   rm -rf "$tmp/r"
   mkdir -p "$tmp/r"
   cp -r lid-extension.yaml setup.md integrations "$tmp/r/"
-  for d in files scripts; do [ -d "$d" ] && cp -r "$d" "$tmp/r/"; done
-  for c in credential-types/*/Cargo.toml; do
+  # What validate.py reads for hooks (epic 230): the hooks files, their guide, and the
+  # component crate's manifest at the declared built-in path.
+  for d in files scripts hooks docs; do [ -d "$d" ] && cp -r "$d" "$tmp/r/"; done
+  for c in credential-types/*/Cargo.toml hooks-components/*/Cargo.toml; do
     [ -f "$c" ] || continue
     mkdir -p "$tmp/r/$(dirname "$c")"
     cp "$c" "$tmp/r/$c"

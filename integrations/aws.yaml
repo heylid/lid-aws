@@ -30,6 +30,14 @@ instructions: |
   credentials), which are refused. If a task needs another role, ask for a credential that
   assumes that role instead. A request that is refused says why in a `lid_refused` error.
 
+  CloudWatch alarm webhooks: if the user installs the `aws.cloudwatch_alarm` webhook on this
+  instance, Lid creates an EventBridge connection, API destination, rule and target in each
+  region listed in the `regions` parameter (`{{params.regions}}` when set) and delivers alarm
+  state changes there to Lid handlers. That provisioning is done by Lid outside the sandbox
+  with this credential (see the setup guide for the IAM permissions it needs); nothing for it
+  runs in the sandbox, and the `region` parameter above is only the CLI/SDK default — alarm
+  regions are the separate `regions` list.
+
   The AWS MCP Server (only if this attachment turns it on) is a remote server that Lid signs
   with the credential; it needs no sandbox. Its endpoint is `us-east-1`, and the region
   `{{params.region}}` goes in each request's `_meta` as `AWS_REGION`, so name another region in
@@ -94,6 +102,20 @@ parameters:
     default: us-east-1
     max_length: 32
     pattern: "[a-z]{2}(-[a-z]+)+-[0-9]{1,2}"
+  - name: regions
+    title: Alarm webhook regions
+    description: >-
+      Regions where the CloudWatch alarm webhook (aws.cloudwatch_alarm) is installed:
+      EventBridge in each region delivers alarm state changes to Lid. Chosen with the region
+      picker when you install the webhook on this instance, and stored here as comma-separated
+      region codes such as us-east-1,eu-west-1. With an IAM Identity Center (SSO) credential
+      only that credential's configured region can be selected. Leave unset until you install
+      the webhook.
+    scope: instance
+    kind: string
+    required: false
+    max_length: 512
+    pattern: "[a-z]{2}(-[a-z]+)+-[0-9]{1,2}(,[a-z]{2}(-[a-z]+)+-[0-9]{1,2})*"
   - name: mcp
     title: AWS MCP server
     description: >-

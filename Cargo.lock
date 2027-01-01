@@ -942,6 +942,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lid-aws-hooks"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "lid-aws-type"
 version = "0.2.1"
 dependencies = [

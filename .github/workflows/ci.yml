@@ -40,13 +40,13 @@ jobs:
       - name: cargo clippy
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy --target wasm32-unknown-unknown -p lid-aws-type --locked -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown -p lid-aws-type -p lid-aws-hooks --locked -- -D warnings
 
       - name: Build the components
         run: scripts/build.sh
 
       - name: cargo test
-        run: LID_AWS_WASM="$PWD/dist/aws.wasm" cargo test --workspace --locked
+        run: LID_AWS_WASM="$PWD/dist/aws.wasm" LID_AWS_HOOKS_WASM="$PWD/dist/aws-hooks.wasm" cargo test --workspace --locked
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
