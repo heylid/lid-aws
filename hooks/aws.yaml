@@ -164,5 +164,6 @@ types:
       delivery_id_field: id
       match:
         # EventBridge carries the kind in the payload, not a header (IN7).
-        payload_field: detail-type
+        # Canonical key is `field` (lid-hooks normalized_match + profiles schema).
+        field: detail-type
         value: CloudWatch Alarm State Change

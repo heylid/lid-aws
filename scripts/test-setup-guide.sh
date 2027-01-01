@@ -75,4 +75,10 @@ expect no-delivery-id "delivery_id_header or delivery_id_field"
 fresh; sed -i 's/delivery_id_field: id/delivery_id_field: nope/' "$tmp/r/hooks/aws.yaml"
 expect bad-delivery-id-field "is not a declared schema property"
 
+fresh; sed -i 's/delivery_id_field: id/delivery_id_field: detail.nope/' "$tmp/r/hooks/aws.yaml"
+expect bad-dotted-delivery-id-field "is not a declared schema property"
+
+fresh; sed -i 's/^        field: detail-type/        payload_field: detail-type/' "$tmp/r/hooks/aws.yaml"
+expect noncanonical-match-key "canonical field/header"
+
 echo "setup guide tests passed"

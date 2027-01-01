@@ -157,6 +157,15 @@ for rel in ext.get("hooks", []):
             errors.append(f"{rel}: type {tname!r} delivery.mode must be direct or wasm")
         if delivery.get("mode") == "direct" and not (delivery.get("match") or {}).get("value"):
             errors.append(f"{rel}: type {tname!r} direct delivery needs a match value")
+        _match = delivery.get("match")
+        if delivery.get("mode") == "direct" and isinstance(_match, dict):
+            # Canonical match keys only (lid-hooks normalized_match + profiles
+            # schema): {field, value} or {header, value}. A stray spelling
+            # such as payload_field matches nothing downstream.
+            if not set(_match) <= {"field", "header", "value"} or ("field" in _match) == ("header" in _match):
+                errors.append(
+                    f"{rel}: type {tname!r} direct delivery match must use canonical field/header + value"
+                )
         # Dedup (IN5): a direct type needs a declared delivery-id source, or
         # lid-hooks cannot recognise provider retries (e.g. EventBridge's
         # at-least-once redelivery) — for aws.cloudwatch_alarm that is the
@@ -172,11 +181,23 @@ for rel in ext.get("hooks", []):
             if _did is not None and (not isinstance(_did, str) or not _did.strip()):
                 errors.append(f"{rel}: type {tname!r} delivery.{_did_key} must be a non-empty string")
         _did_field = delivery.get("delivery_id_field")
-        if isinstance(_did_field, str) and "." not in _did_field:
-            _props = ((t.get("schema") or {}).get("properties") or {})
-            if _props and _did_field not in _props:
+        if isinstance(_did_field, str) and _did_field.strip():
+            # Walk every dotted segment through the declared schema properties
+            # (e.g. detail.alarmName descends into detail's properties): a
+            # segment that is not declared at that level — including a schema
+            # with no properties there — means the declared path reads nothing
+            # at runtime and dedup would silently no-op.
+            _cur = t.get("schema") or {}
+            _bad = None
+            for _seg in _did_field.split("."):
+                _props = _cur.get("properties") if isinstance(_cur, dict) else None
+                if not isinstance(_props, dict) or _seg not in _props:
+                    _bad = _seg
+                    break
+                _cur = _props[_seg] or {}
+            if _bad is not None:
                 errors.append(
-                    f"{rel}: type {tname!r} delivery_id_field {_did_field!r} is not a declared schema property"
+                    f"{rel}: type {tname!r} delivery_id_field {_did_field!r} is not a declared schema property path"
                 )
 
 # The setup guide (epic heylid/lid-system-docs#139, contract section 4): a Markdown file in this
