@@ -46,6 +46,7 @@ to list operable regions for a static or assume-role credential:
       "Action": [
         "events:CreateConnection",
         "events:DeleteConnection",
+        "events:ListConnections",
         "events:CreateApiDestination",
         "events:DescribeApiDestination",
         "events:DeleteApiDestination",
@@ -129,7 +130,12 @@ registration secret. Inputs (JSON object; aliases accepted):
   Names are derived deterministically from the registration id (or the ids
   in `endpoint_url`): `lid-<id>-conn`, `lid-<id>-dest`, `lid-<id>-rule`
   (sanitized, ≤64 chars). A mid-sequence failure deletes what was created
-  (reverse order, forced rule delete) before reporting.
+  (reverse order, forced rule delete) before reporting. On a retry that
+  finds a deterministic name already there (`ResourceAlreadyExistsException`),
+  the existing connection (via `ListConnections`) or destination (via
+  `DescribeApiDestination`, endpoint-checked; deleted and recreated once if
+  stale) is adopted instead of bricking — `PutRule`/`PutTargets` are upserts
+  by name/id. China regions (`cn-*`) use `events.<region>.amazonaws.com.cn`.
 - `unregister`: `target`, `handle`. `RemoveTargets` → `DeleteRule` →
   `DeleteApiDestination` → `DeleteConnection`; `not_found` at any step is
   success, other errors are still attempted through and the first is
@@ -139,12 +145,14 @@ registration secret. Inputs (JSON object; aliases accepted):
   or `{"status":"missing","missing":["destination"|"rule"]}`.
 - `list_targets`: `credential` (or top-level fields) with the slot
   credential's non-secret `mode` (`keys`/`role`/`sso`) and, for SSO,
-  `sso_region` (aliases `credential_region`, `configured_region`,
-  `account_id`/`start_url` also mark SSO). SSO → singleton
+  `sso_region` (aliases `credential_region`, `configured_region`). An
+  explicit `mode` always wins; `account_id`/`start_url` mark SSO only when
+  no mode was sent. SSO → singleton
   `{"targets":[{"id":<region>,"label":<region>}],"source":"sso_configured_region"}`;
-  otherwise `ec2:DescribeRegions` (home region `us-east-1`, or
-  `us-gov-west-1` for `aws-us-gov`) filtered to enabled regions
-  (`optInStatus` `enabled` / `not-opt-in-required`), sorted:
+  otherwise `ec2:DescribeRegions` (home region `us-east-1`, `us-gov-west-1`
+  for `aws-us-gov`, `cn-north-1` on `amazonaws.com.cn` for `aws-cn`) filtered
+  to enabled regions (`optInStatus` `opt-in-not-required` — enabled by
+  default — or `opted-in`; `not-opted-in` regions are excluded), sorted:
   `{"targets":[{"id":…,"label":…}],"source":"ec2_describe_regions"}`.
 
 Failures return `{"status":"failed","error_category":<category>,"error":

@@ -147,7 +147,7 @@ Docker's automatic ECR login covers only this account's registry in the default 
 Installing the `aws.cloudwatch_alarm` webhook on an instance creates, per selected region
 (the instance's `regions` parameter), an EventBridge connection, API destination, rule and
 target as this credential. It needs, in each region: `events:CreateConnection`,
-`events:DeleteConnection`, `events:CreateApiDestination`, `events:DescribeApiDestination`,
+`events:DeleteConnection`, `events:ListConnections`, `events:CreateApiDestination`, `events:DescribeApiDestination`,
 `events:DeleteApiDestination`, `events:PutRule`, `events:DescribeRule`, `events:DeleteRule`,
 `events:PutTargets` and `events:RemoveTargets` (resource `"*"` is the simple form; several
 create actions take no resource ARN), plus `ec2:DescribeRegions` on `"*"` so the region

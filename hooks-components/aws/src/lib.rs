@@ -90,7 +90,7 @@ pub trait HooksHost {
 
 // ---- errors: mapped categories (IN9), never a secret, never a whole body ----
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct OpError {
     category: &'static str,
     code: String,
@@ -462,13 +462,24 @@ fn parse_error(what: &str, r: &HttpResp) -> OpError {
     OpError::provider(category_for(&code, r.status), code, message, r.status)
 }
 
-/// One EventBridge JSON-1.1 call: `POST https://events.{region}.amazonaws.com/`
+/// The DNS suffix for a region: China (`cn-*`, partition `aws-cn`) is
+/// `amazonaws.com.cn`; every other partition (including `aws-us-gov`) is
+/// `amazonaws.com`.
+fn dns_suffix(region: &str) -> &'static str {
+    if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    }
+}
+
+/// One EventBridge JSON-1.1 call: `POST https://events.{region}.<suffix>/`
 /// with `X-Amz-Target: AmazonEventBridge.<op>`.
 fn events<H: HooksHost>(h: &mut H, region: &str, op: &str, body: Value) -> Result<Value, OpError> {
     let what = format!("AmazonEventBridge.{op}");
     let req = HttpReq {
         method: "POST".into(),
-        url: format!("https://events.{region}.amazonaws.com/"),
+        url: format!("https://events.{region}.{}/", dns_suffix(region)),
         headers: vec![
             ("content-type".into(), "application/x-amz-json-1.1".into()),
             ("x-amz-target".into(), what.clone()),
@@ -511,6 +522,119 @@ fn cleanup<H: HooksHost>(h: &mut H, region: &str, names: &Names, rule: bool, des
     }
 }
 
+fn is_already_exists(e: &OpError) -> bool {
+    e.code.to_ascii_lowercase().contains("alreadyexists")
+}
+
+fn arn_field(v: &Value, keys: &[&str], what: &str) -> Result<String, OpError> {
+    field(v, keys).map(str::to_string).ok_or_else(|| {
+        OpError::provider(
+            "provider_unavailable",
+            "missing_arn",
+            format!("{what}: the answer has no ARN"),
+            200,
+        )
+    })
+}
+
+/// `CreateConnection`, returning the connection ARN. Names are deterministic
+/// per registration, so a retry after a crash (or a rollback delete that
+/// failed transiently) hits `ResourceAlreadyExistsException` instead of
+/// bricking forever: adopt the existing connection found by exact name via
+/// `ListConnections` and carry on (the registration secret is per
+/// registration, so the adopted connection carries the same secret).
+fn create_connection<H: HooksHost>(h: &mut H, region: &str, names: &Names) -> Result<String, OpError> {
+    let body = json!({
+        "Name": names.connection,
+        "Description": "Lid CloudWatch alarm webhook",
+        "AuthorizationType": "API_KEY",
+        "AuthParameters": { "ApiKeyAuthParameters": {
+            "ApiKeyName": SECRET_HEADER,
+            "ApiKeyValue": SECRET_MARKER,
+        } },
+    });
+    match events(h, region, "CreateConnection", body) {
+        Ok(v) => arn_field(&v, &["ConnectionArn", "Arn"], "CreateConnection"),
+        Err(e) if is_already_exists(&e) => {
+            match events(h, region, "ListConnections", json!({ "NamePrefix": names.connection })) {
+                Ok(list) => {
+                    let found = list.get("Connections").and_then(Value::as_array).and_then(|a| {
+                        a.iter()
+                            .find(|c| field(c, &["Name"]) == Some(names.connection.as_str()))
+                    });
+                    match found {
+                        Some(c) => arn_field(c, &["ConnectionArn", "Arn"], "CreateConnection").map_err(|_| e.clone()),
+                        None => Err(e),
+                    }
+                }
+                Err(_) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `CreateApiDestination`, returning the destination ARN. On
+/// `ResourceAlreadyExistsException` (delete+recreate form would orphan the
+/// old destination's rule target), adopt the existing destination when its
+/// endpoint is this registration's; a stale endpoint (an earlier attempt
+/// with a different endpoint) is deleted and recreated once.
+fn create_destination<H: HooksHost>(
+    h: &mut H,
+    region: &str,
+    names: &Names,
+    conn_arn: &str,
+    endpoint: &str,
+) -> Result<String, OpError> {
+    let body = json!({
+        "Name": names.destination,
+        "ConnectionArn": conn_arn,
+        "Endpoint": endpoint,
+        "HttpMethod": "POST",
+    });
+    match events(h, region, "CreateApiDestination", body.clone()) {
+        Ok(v) => arn_field(
+            &v,
+            &["ApiDestinationArn", "Arn", "DestinationArn"],
+            "CreateApiDestination",
+        ),
+        Err(e) if is_already_exists(&e) => {
+            let Ok(existing) = events(
+                h,
+                region,
+                "DescribeApiDestination",
+                json!({ "Name": names.destination }),
+            ) else {
+                return Err(e);
+            };
+            let Some(arn) = field(&existing, &["ApiDestinationArn", "Arn", "DestinationArn"]).map(str::to_string)
+            else {
+                return Err(e);
+            };
+            if field(&existing, &["Endpoint"]).is_none_or(|ep| ep == endpoint) {
+                return Ok(arn);
+            }
+            match events(
+                h,
+                region,
+                "DeleteApiDestination",
+                json!({ "ApiDestinationName": names.destination }),
+            ) {
+                Ok(_) => match events(h, region, "CreateApiDestination", body) {
+                    Ok(v) => arn_field(
+                        &v,
+                        &["ApiDestinationArn", "Arn", "DestinationArn"],
+                        "CreateApiDestination",
+                    ),
+                    Err(e2) => Err(e2),
+                },
+                Err(_) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn register<H: HooksHost>(h: &mut H, input: &Value) -> String {
     let region = region_of(input).unwrap_or_default();
     let fail = |e: OpError| error_json(Some(region.as_str()).filter(|r| !r.is_empty()), &e);
@@ -530,59 +654,20 @@ fn register<H: HooksHost>(h: &mut H, input: &Value) -> String {
         Err(e) => return fail(e),
     };
     // 1. CreateConnection — API-key auth; the value is the marker, substituted
-    //    host-side with the Lid-generated registration secret.
-    let conn = match events(
-        h,
-        &region,
-        "CreateConnection",
-        json!({
-            "Name": names.connection,
-            "Description": "Lid CloudWatch alarm webhook",
-            "AuthorizationType": "API_KEY",
-            "AuthParameters": { "ApiKeyAuthParameters": {
-                "ApiKeyName": SECRET_HEADER,
-                "ApiKeyValue": SECRET_MARKER,
-            } },
-        }),
-    ) {
-        Ok(v) => v,
+    //    host-side with the Lid-generated registration secret. Adopted by name
+    //    on a retry that finds it already there (see create_connection).
+    let conn_arn = match create_connection(h, &region, &names) {
+        Ok(arn) => arn,
         Err(e) => return fail(e),
     };
-    let Some(conn_arn) = field(&conn, &["ConnectionArn", "Arn"]).map(str::to_string) else {
-        cleanup(h, &region, &names, false, false, true);
-        return fail(OpError::provider(
-            "provider_unavailable",
-            "missing_arn",
-            "CreateConnection: the answer has no connection ARN",
-            200,
-        ));
-    };
-    // 2. CreateApiDestination at the registration's Lid endpoint.
-    let dest = match events(
-        h,
-        &region,
-        "CreateApiDestination",
-        json!({
-            "Name": names.destination,
-            "ConnectionArn": conn_arn,
-            "Endpoint": endpoint,
-            "HttpMethod": "POST",
-        }),
-    ) {
-        Ok(v) => v,
+    // 2. CreateApiDestination at the registration's Lid endpoint (adopted by
+    //    name on a retry; see create_destination).
+    let dest_arn = match create_destination(h, &region, &names, &conn_arn, &endpoint) {
+        Ok(arn) => arn,
         Err(e) => {
             cleanup(h, &region, &names, false, false, true);
             return fail(e);
         }
-    };
-    let Some(dest_arn) = field(&dest, &["ApiDestinationArn", "Arn", "DestinationArn"]).map(str::to_string) else {
-        cleanup(h, &region, &names, false, true, true);
-        return fail(OpError::provider(
-            "provider_unavailable",
-            "missing_arn",
-            "CreateApiDestination: the answer has no destination ARN",
-            200,
-        ));
     };
     // 3. PutRule matching all CloudWatch alarm state changes.
     if let Err(e) = events(
@@ -816,25 +901,26 @@ fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[start..end])
 }
 
-/// Enabled regions from an EC2 `DescribeRegions` answer: `optInStatus` of
-/// `enabled` (opted in) or `not-opt-in-required` (on by default). Regions the
-/// account has not opted into report `opt-in-not-required` and are excluded.
+/// Enabled regions from an EC2 `DescribeRegions` answer. The real
+/// `Region.OptInStatus` enum (AWS API docs, `API_Region`) is
+/// `opt-in-not-required` (enabled by default — the standard regions),
+/// `opted-in` (an opt-in region this account has enabled) and
+/// `not-opted-in` (excluded). Fields are read per `<item>` chunk, so their
+/// order inside the item does not matter.
 fn enabled_regions(xml: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut rest = xml;
-    while let Some(at) = rest.find("<regionName>") {
-        let after = &rest[at + "<regionName>".len()..];
-        let Some(end) = after.find("</regionName>") else { break };
-        let (name, tail) = after.split_at(end);
-        let window: String = tail.chars().take(400).collect();
-        let opt_in = xml_tag(&window, "optInStatus");
-        let state = xml_tag(&window, "regionState");
-        let enabled = matches!(opt_in, Some("enabled") | Some("not-opt-in-required"))
-            || (opt_in.is_none() && state == Some("enabled"));
+    for chunk in xml.split("<item>").skip(1) {
+        let chunk = chunk.split("</item>").next().unwrap_or(chunk);
+        let Some(name) = xml_tag(chunk, "regionName") else {
+            continue;
+        };
+        let opt_in = xml_tag(chunk, "optInStatus");
+        let state = xml_tag(chunk, "regionState");
+        let enabled = matches!(opt_in, Some("opt-in-not-required") | Some("opted-in"))
+            || (opt_in.is_none() && matches!(state, Some("enabled") | Some("enabled-by-default")));
         if enabled && is_region(name) && !out.iter().any(|r| r == name) {
             out.push(name.to_string());
         }
-        rest = &after[end..];
     }
     out.sort();
     out
@@ -856,10 +942,15 @@ fn list_targets<H: HooksHost>(h: &mut H, input: &Value) -> String {
     let mode = cred_mode(input);
     let sso_region = sso_region_of(input);
     let sso_hint = lookup_str(input, &["account_id", "start_url"]).is_some();
-    if mode.as_deref() == Some("sso")
-        || (sso_region.is_some() && sso_hint)
-        || (mode.is_none() && sso_region.is_some() && lookup_str(input, &["sso_region"]).is_some())
-    {
+    // An explicit mode always wins: `keys`/`role` credentials also surface facts like
+    // `account_id`, and an instance `region` is not an SSO configured region. The SSO
+    // hints below only apply when profiles sent no mode at all.
+    let is_sso = match mode.as_deref() {
+        Some("sso") => true,
+        Some(_) => false,
+        None => (sso_region.is_some() && sso_hint) || lookup_str(input, &["sso_region"]).is_some(),
+    };
+    if is_sso {
         // SSO: the credential's configured region is the only operable one
         // (Decision 20); no AWS call is made (or needed).
         let Some(region) = sso_region else {
@@ -881,13 +972,25 @@ fn list_targets<H: HooksHost>(h: &mut H, input: &Value) -> String {
         .to_string();
     }
     // Static / assume-role (and unknown): the account's enabled regions. The
-    // EC2 endpoint only needs a home region; GovCloud uses its own.
-    let gov = lookup_str(input, &["partition"]).is_some_and(|p| p == "aws-us-gov")
-        || sso_region.as_deref().is_some_and(|r| r.starts_with("us-gov-"));
-    let home = if gov { "us-gov-west-1" } else { "us-east-1" };
+    // EC2 endpoint only needs a home region in the credential's partition:
+    // GovCloud and China use their own.
+    let partition = lookup_str(input, &["partition"]).unwrap_or_default();
+    let hint = sso_region.as_deref().unwrap_or("");
+    let gov = partition == "aws-us-gov" || hint.starts_with("us-gov-");
+    let cn = partition == "aws-cn" || hint.starts_with("cn-");
+    let home = if gov {
+        "us-gov-west-1"
+    } else if cn {
+        "cn-north-1"
+    } else {
+        "us-east-1"
+    };
     let req = HttpReq {
         method: "GET".into(),
-        url: format!("https://ec2.{home}.amazonaws.com/?Action=DescribeRegions&Version=2016-11-15"),
+        url: format!(
+            "https://ec2.{home}.{}/?Action=DescribeRegions&Version=2016-11-15",
+            dns_suffix(home)
+        ),
         headers: vec![],
         body: vec![],
     };
@@ -1314,11 +1417,14 @@ mod tests {
 
     #[test]
     fn list_targets_static_lists_enabled_regions_from_describe_regions() {
+        // Real EC2 values (RegionOptInStatus): opted-in and opt-in-not-required
+        // (enabled by default) are in; not-opted-in is out. Field order inside
+        // an <item> varies (optInStatus first here), as in AWS's own answers.
         let xml = "\
             <DescribeRegionsResponse><regionInfo>\
-            <item><regionName>eu-west-1</regionName><optInStatus>enabled</optInStatus></item>\
-            <item><regionName>us-east-1</regionName><optInStatus>not-opt-in-required</optInStatus></item>\
-            <item><regionName>eu-south-2</regionName><optInStatus>opt-in-not-required</optInStatus></item>\
+            <item><optInStatus>opted-in</optInStatus><regionName>eu-west-1</regionName><regionState>enabled</regionState></item>\
+            <item><optInStatus>opt-in-not-required</optInStatus><regionName>us-east-1</regionName><regionState>enabled</regionState></item>\
+            <item><regionName>eu-south-2</regionName><optInStatus>not-opted-in</optInStatus><regionState>disabled</regionState></item>\
             <item><regionName>ap-south-1</regionName><regionState>enabled</regionState></item>\
             </regionInfo></DescribeRegionsResponse>";
         let (out, h) = run(
@@ -1360,6 +1466,165 @@ mod tests {
             })],
         );
         assert_eq!(out["error_category"], "permission_denied");
+    }
+
+    #[test]
+    fn enabled_regions_uses_the_real_opt_in_status_enum() {
+        // RegionOptInStatus (AWS API docs): opt-in-not-required (standard
+        // regions, enabled by default) and opted-in are enabled;
+        // not-opted-in is not.
+        let xml = "\
+            <regionInfo>\
+            <item><optInStatus>opt-in-not-required</optInStatus><regionName>us-east-1</regionName></item>\
+            <item><optInStatus>opted-in</optInStatus><regionName>eu-west-1</regionName></item>\
+            <item><optInStatus>not-opted-in</optInStatus><regionName>eu-south-2</regionName></item>\
+            </regionInfo>";
+        assert_eq!(enabled_regions(xml), ["eu-west-1", "us-east-1"]);
+    }
+
+    #[test]
+    fn register_retry_adopts_existing_connection_and_destination() {
+        // Deterministic names: a retry after a crash finds both already there and
+        // adopts them by name instead of bricking on AlreadyExists.
+        let (out, h) = run(
+            "register",
+            &register_input(),
+            vec![
+                err(400, "ResourceAlreadyExistsException", "already exists"),
+                ok(
+                    r#"{"Connections":[{"Name":"lid-reg-2-conn","ConnectionArn":"arn:c"},{"Name":"lid-other-conn","ConnectionArn":"arn:x"}]}"#,
+                ),
+                err(400, "ResourceAlreadyExistsException", "already exists"),
+                ok(&format!(
+                    r#"{{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:d","Endpoint":"{ENDPOINT}"}}"#
+                )),
+                ok("{}"),
+                ok(r#"{"FailedEntryCount":0}"#),
+            ],
+        );
+        assert_eq!(out["status"], "installed", "{out}");
+        assert_eq!(
+            h.targets(),
+            [
+                "AmazonEventBridge.CreateConnection",
+                "AmazonEventBridge.ListConnections",
+                "AmazonEventBridge.CreateApiDestination",
+                "AmazonEventBridge.DescribeApiDestination",
+                "AmazonEventBridge.PutRule",
+                "AmazonEventBridge.PutTargets",
+            ]
+        );
+        assert_eq!(h.body(1), json!({ "NamePrefix": "lid-reg-2-conn" }));
+        assert_eq!(h.body(5)["Targets"][0]["Arn"], "arn:d");
+    }
+
+    #[test]
+    fn register_retry_recreates_a_destination_with_a_stale_endpoint() {
+        let (out, h) = run(
+            "register",
+            &register_input(),
+            vec![
+                ok(r#"{"ConnectionArn":"arn:c"}"#),
+                err(400, "ResourceAlreadyExistsException", "already exists"),
+                ok(
+                    r#"{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:old","Endpoint":"https://hooks.example.test/stale"}"#,
+                ),
+                ok("{}"),
+                ok(r#"{"ApiDestinationArn":"arn:new"}"#),
+                ok("{}"),
+                ok(r#"{"FailedEntryCount":0}"#),
+            ],
+        );
+        assert_eq!(out["status"], "installed", "{out}");
+        assert_eq!(h.targets()[3], "AmazonEventBridge.DeleteApiDestination");
+        assert_eq!(h.targets()[4], "AmazonEventBridge.CreateApiDestination");
+        assert_eq!(h.body(6)["Targets"][0]["Arn"], "arn:new");
+    }
+
+    #[test]
+    fn list_targets_explicit_keys_mode_wins_over_sso_hints() {
+        // account_id/sso_region facts on a keys credential must not turn the
+        // listing into the SSO singleton: an explicit mode always wins.
+        let xml = "\
+            <regionInfo>\
+            <item><optInStatus>opt-in-not-required</optInStatus><regionName>us-east-1</regionName></item>\
+            <item><optInStatus>opted-in</optInStatus><regionName>eu-west-1</regionName></item>\
+            </regionInfo>";
+        let (out, h) = run(
+            "list_targets",
+            r#"{"credential":{"mode":"keys","account_id":"123456789012","sso_region":"eu-west-1"}}"#,
+            vec![Ok(HttpResp {
+                status: 200,
+                headers: vec![],
+                body: xml.as_bytes().to_vec(),
+            })],
+        );
+        assert_eq!(h.requests.len(), 1, "EC2 is asked, not the SSO singleton");
+        assert_eq!(out["source"], "ec2_describe_regions");
+        let ids: Vec<&str> = out["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["eu-west-1", "us-east-1"]);
+    }
+
+    #[test]
+    fn register_in_aws_cn_uses_the_china_dns_suffix() {
+        let input = json!({
+            "target": "cn-north-1",
+            "endpoint_url": ENDPOINT,
+            "registration_id": "reg-2",
+        })
+        .to_string();
+        let (out, h) = run(
+            "register",
+            &input,
+            vec![
+                ok(r#"{"ConnectionArn":"arn:c"}"#),
+                ok(r#"{"ApiDestinationArn":"arn:d"}"#),
+                ok("{}"),
+                ok(r#"{"FailedEntryCount":0}"#),
+            ],
+        );
+        assert_eq!(out["status"], "installed", "{out}");
+        assert!(
+            h.requests
+                .iter()
+                .all(|r| r.url == "https://events.cn-north-1.amazonaws.com.cn/"),
+            "{:?}",
+            h.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn list_targets_in_aws_cn_uses_the_china_ec2_endpoint() {
+        let xml = "\
+            <regionInfo>\
+            <item><optInStatus>opt-in-not-required</optInStatus><regionName>cn-north-1</regionName></item>\
+            <item><optInStatus>opted-in</optInStatus><regionName>cn-northwest-1</regionName></item>\
+            </regionInfo>";
+        let (out, h) = run(
+            "list_targets",
+            r#"{"credential_mode":"keys","partition":"aws-cn"}"#,
+            vec![Ok(HttpResp {
+                status: 200,
+                headers: vec![],
+                body: xml.as_bytes().to_vec(),
+            })],
+        );
+        assert_eq!(
+            h.requests[0].url,
+            "https://ec2.cn-north-1.amazonaws.com.cn/?Action=DescribeRegions&Version=2016-11-15"
+        );
+        let ids: Vec<&str> = out["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cn-north-1", "cn-northwest-1"]);
     }
 
     #[test]
