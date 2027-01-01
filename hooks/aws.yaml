@@ -27,7 +27,7 @@ registration:
     # selection is persisted in the instance's `regions` parameter
     # (integrations/aws.yaml).
     kind: component_list
-    param: regions
+    parameter: regions
 guide: docs/hooks.md
 types:
   - name: aws.cloudwatch_alarm

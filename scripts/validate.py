@@ -130,8 +130,8 @@ for rel in ext.get("hooks", []):
         if mode != "component":
             errors.append(f"{rel}: component_list targets need component registration (list_targets)")
         params = {p.get("name") for p in integ.get("parameters", [])}
-        if targets.get("param") not in params:
-            errors.append(f"{rel}: targets.param {targets.get('param')!r} is not a parameter of integration {integ_name}")
+        if targets.get("parameter") not in params:
+            errors.append(f"{rel}: targets.parameter {targets.get('parameter')!r} is not a parameter of integration {integ_name}")
     if doc.get("guide"):
         gp = (root / doc["guide"]).resolve()
         if ".." in pathlib.PurePosixPath(doc["guide"]).parts or root not in gp.parents or not gp.is_file():
