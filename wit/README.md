@@ -14,3 +14,10 @@ that last changed `wit/0.3.0/credential-type.wit`; the file is byte-identical to
 
 lid-credentials' CI compares the versions vendored here; `scripts/check-wit.sh [branch]` does
 the same by hand (it needs `gh` with read access to lid-credentials).
+
+`hooks/hooks.wit` is `lid:hooks-component@0.1.0`, the interface between a hooks component and
+Lid's host (`typehost`), owned by `heylid/lid-extensions` (`wit/hooks/hooks.wit`, epic
+heylid/lid-system-docs#230). It is vendored unchanged for the `aws` hooks component
+(`hooks-components/aws`); don't edit it here — change it in lid-extensions and copy it again.
+`scripts/check-wit.sh` compares only the numeric version directories (`0.3.0/`), so this copy
+is checked by eye against lid-extensions when it changes.

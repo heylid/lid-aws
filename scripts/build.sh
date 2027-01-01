@@ -31,9 +31,10 @@ export RUSTFLAGS="--remap-path-prefix=$root=/lid-aws --remap-path-prefix=$cargo_
 types=(aws)
 mkdir -p dist
 rm -f dist/*.wasm dist/SHA256SUMS
-$cargo build --locked --release --target wasm32-unknown-unknown -p lid-aws-type
+$cargo build --locked --release --target wasm32-unknown-unknown -p lid-aws-type -p lid-aws-hooks
 for t in "${types[@]}"; do
   name=$t${version:+-$version}
   "$target_dir/release/componentize" "$target_dir/wasm32-unknown-unknown/release/$t.wasm" "dist/$name.wasm"
 done
+"$target_dir/release/componentize" "$target_dir/wasm32-unknown-unknown/release/aws_hooks.wasm" "dist/aws-hooks.wasm"
 (cd dist && sha256sum -- *.wasm > SHA256SUMS && cat SHA256SUMS)

@@ -1,0 +1,35 @@
+package lid:hooks-component@0.1.0;
+
+/// The host functions a hooks component may call (EX8). Secrets never cross
+/// this interface: `hmac-verify` and `secret-equal` answer a boolean only, and
+/// `http-request` is performed by the host (marker substitution and slot
+/// application happen host-side before send; the guest sees status/body only).
+interface host {
+    /// Install-time ops only (`register`, `unregister`, `status`,
+    /// `list-targets`); refused for `verify`/`verify-challenge`/`transform`.
+    /// The ok result is `(status, headers, body)`. The signature is flat
+    /// (no record types) by design.
+    http-request: func(method: string, url: string, headers: list<tuple<string, string>>, body: list<u8>)
+        -> result<tuple<u16, list<tuple<string, string>>, list<u8>>, string>;
+    /// Verify ops only. The host computes HMAC-SHA256 over `message` with the
+    /// resolved verification secret and constant-time-compares the hex decoded
+    /// `signature-hex`. Answers a boolean only.
+    hmac-verify: func(message: string, signature-hex: string) -> bool;
+    /// Verify ops only. Constant-time comparison of `candidate` with the
+    /// resolved verification secret. Answers a boolean only.
+    secret-equal: func(candidate: string) -> bool;
+    log: func(line: string);
+}
+
+world hooks-component {
+    import host;
+
+    /// One JSON-in/JSON-out entry point. `input` and the `ok` result are JSON
+    /// text. `op` is one of `register`, `unregister`, `status`,
+    /// `list-targets`, `verify`, `verify-challenge`, `transform` (the
+    /// intra-service wire spells the fourth `list_targets`).
+    export invoke: func(op: string, input: string) -> result<string, string>;
+    /// JSON text: at least `{"slug": string, "ops": [string]}` (unknown ops in
+    /// `ops` are refused at registration).
+    export metadata: func() -> string;
+}
