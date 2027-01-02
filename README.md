@@ -57,11 +57,14 @@ links; the provider's wording may change, so update the guide when it does.
 ## How it is laid out
 
 ```
-lid-extension.yaml          the extension: name, title, its setup guide, its credential type and integration
+lid-extension.yaml          the extension: name, title, its setup guide, its credential type, integration and hooks
 setup.md                    the setup guide (served to people and to Lid's setup agent)
 integrations/aws.yaml       the `aws` integration (files/, scripts/ecr-docker.sh): what a sandbox gets
 credential-types/aws/       the `aws` type: a Rust crate compiled to a component
+hooks/aws.yaml              the `aws.cloudwatch_alarm` hook type (signature, registration, schema; guide: docs/hooks.md)
+hooks-components/aws/       the `aws` hooks component: EventBridge provisioning per region (epic #230)
 wit/0.3.0/                  lid:credential-type@0.3.0, vendored from lid-credentials (see wit/README.md)
+wit/hooks/                  lid:hooks-component@0.1.0, vendored from lid-extensions (see wit/README.md)
 schemas/                    lid-profiles' manifest schemas, vendored (scripts/validate.py)
 harness/                    tests only: runs a component the way Lid's typehost does
 tools/componentize/         wraps the compiled module into a component (no WASI)
@@ -73,13 +76,13 @@ scripts/                    build.sh, repro.sh, test.sh, check-wit.sh, validate.
 Rust is pinned by `rust-toolchain.toml` (with the `wasm32-unknown-unknown` target).
 
 ```sh
-scripts/build.sh              # dist/aws.wasm and dist/SHA256SUMS
-scripts/test.sh               # build, then every test (the harness runs dist/aws.wasm)
+scripts/build.sh              # dist/aws.wasm, dist/aws-hooks.wasm and dist/SHA256SUMS
+scripts/test.sh               # build, then every test (the harness runs both components)
 scripts/repro.sh              # two builds from scratch at different paths; fails if they differ
 scripts/check-wit.sh [branch] # wit/ against lid-credentials' (needs gh with access to it)
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy --target wasm32-unknown-unknown -p lid-aws-type --locked -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p lid-aws-type -p lid-aws-hooks --locked -- -D warnings
 ```
 
 `CARGO_CMD` makes the scripts run another cargo (e.g. a wrapper that limits jobs).
@@ -96,7 +99,13 @@ and redaction. The harness tests (`harness/tests/`) run the built component in w
 typehost's linker and limits: the signatures are compared with `aws-sigv4`'s (the AWS SDK's
 signer) for Bedrock, S3 and other services' requests, the EKS token is compared with the AWS CLI's
 own output, and and STS and IAM Identity Center are fakes, including
-hostile answers (huge, malformed, redirects, errors echoing a secret).
+hostile answers (huge, malformed, redirects, errors echoing a secret). The hooks component's
+unit tests (`cargo test -p lid-aws-hooks`) run its EventBridge/EC2 logic against a scripted
+fake host — request order and bodies (including the `{{lid:generated-secret}}` marker, never
+a value), rollback, 404-tolerant uninstall, SSO vs enabled-region listing, and error-category
+mapping — and `harness/tests/hooks.rs` checks the built component imports only
+`lid:hooks-component/host@0.1.0`. The `aws.cloudwatch_alarm` hook, its IAM guide and the
+component contract are in `docs/hooks.md` (declared from `hooks/aws.yaml`).
 
 **CI** (`.github/workflows/ci.yml`, GitHub-hosted runners: this repository is public): fmt,
 clippy, the build, the tests, the reproducibility check, and the integration's manifests (schema)

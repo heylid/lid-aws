@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["credential-types/aws", "harness", "tools/componentize"]
+members = ["credential-types/aws", "hooks-components/aws", "harness", "tools/componentize"]
 
 [workspace.package]
 edition = "2024"

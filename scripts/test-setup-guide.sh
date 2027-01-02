@@ -16,8 +16,10 @@ fresh() {
   rm -rf "$tmp/r"
   mkdir -p "$tmp/r"
   cp -r lid-extension.yaml setup.md integrations "$tmp/r/"
-  for d in files scripts; do [ -d "$d" ] && cp -r "$d" "$tmp/r/"; done
-  for c in credential-types/*/Cargo.toml; do
+  # What validate.py reads for hooks (epic 230): the hooks files, their guide, and the
+  # component crate's manifest at the declared built-in path.
+  for d in files scripts hooks docs; do [ -d "$d" ] && cp -r "$d" "$tmp/r/"; done
+  for c in credential-types/*/Cargo.toml hooks-components/*/Cargo.toml; do
     [ -f "$c" ] || continue
     mkdir -p "$tmp/r/$(dirname "$c")"
     cp "$c" "$tmp/r/$c"
@@ -63,5 +65,20 @@ expect no-failures "no '## Failures' section"
 
 fresh; printf '\xff\xfe' >> "$tmp/r/setup.md"
 expect not-utf8 "not UTF-8"
+
+# Dedup declaration (epic 230, IN5): aws.cloudwatch_alarm must name the
+# EventBridge envelope `id` as its delivery-id source, or lid-hooks cannot
+# dedupe EventBridge's at-least-once redeliveries.
+fresh; sed -i '/delivery_id_field:/d' "$tmp/r/hooks/aws.yaml"
+expect no-delivery-id "delivery_id_header or delivery_id_field"
+
+fresh; sed -i 's/delivery_id_field: id/delivery_id_field: nope/' "$tmp/r/hooks/aws.yaml"
+expect bad-delivery-id-field "is not a declared schema property"
+
+fresh; sed -i 's/delivery_id_field: id/delivery_id_field: detail.nope/' "$tmp/r/hooks/aws.yaml"
+expect bad-dotted-delivery-id-field "is not a declared schema property"
+
+fresh; sed -i 's/^        field: detail-type/        payload_field: detail-type/' "$tmp/r/hooks/aws.yaml"
+expect noncanonical-match-key "canonical field/header"
 
 echo "setup guide tests passed"

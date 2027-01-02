@@ -1,0 +1,169 @@
+# Hooks for the `aws` integration (epic heylid/lid-system-docs#230, IN1/IN6/IN7/IN9):
+# Lid receives CloudWatch alarm state changes that EventBridge delivers to a
+# per-registration endpoint. Each target is one AWS region; the component in
+# `hooks-components/aws` provisions the EventBridge resources there (see
+# docs/hooks.md for the permissions, the SSO single-region note, the manual
+# endpoint alternative, and the component's input/output contract).
+integration: aws
+signature:
+  # EventBridge API destinations send this header with the connection's API
+  # key; its value is the Lid-generated registration secret, created by
+  # lid-hooks per registration and substituted host-side into the connection
+  # the component creates (the guest only ever emits the marker). Lid
+  # verifies it locally (constant-time) before firing.
+  scheme: header-secret
+  header: X-Lid-Secret
+  secret_source: lid_generated
+component:
+  # Built-in form (IN1, mirroring credential_types): `path` is the directory
+  # holding the crate, compiled to a wasm component and run by lid-extensions.
+  name: aws
+  path: hooks-components/aws
+registration:
+  mode: component
+  credential_slot: aws
+  targets:
+    # Regions, chosen with the component's list_targets picker; the
+    # selection is persisted in the instance's `regions` parameter
+    # (integrations/aws.yaml).
+    kind: component_list
+    parameter: regions
+guide: docs/hooks.md
+types:
+  - name: aws.cloudwatch_alarm
+    title: CloudWatch alarm state change
+    description: >-
+      A CloudWatch alarm changed state (to OK, ALARM or INSUFFICIENT_DATA) in
+      one of this instance's regions. Fired from the EventBridge
+      "CloudWatch Alarm State Change" event the rule in that region matches;
+      the schema below is a subset of the native event (extra native
+      properties are allowed and preserved, handlers may reference the
+      declared paths).
+    schema:
+      $schema: http://json-schema.org/draft-07/schema#
+      type: object
+      required: [detail-type, source, detail]
+      properties:
+        version:
+          type: string
+          title: EventBridge version
+          description: The EventBridge event format version.
+          examples: ["0"]
+        id:
+          type: string
+          title: Event ID
+          description: The unique EventBridge event ID.
+          examples: ["9e9b5e6a-1111-2222-3333-444455556666"]
+        detail-type:
+          type: string
+          title: Detail type
+          description: Always "CloudWatch Alarm State Change" for this type.
+          examples: ["CloudWatch Alarm State Change"]
+        source:
+          type: string
+          title: Source
+          description: The event source; always aws.cloudwatch here.
+          examples: ["aws.cloudwatch"]
+        account:
+          type: string
+          title: AWS account ID
+          description: The account the alarm is in (the credential's account).
+          examples: ["123456789012"]
+        time:
+          type: string
+          title: Event time
+          description: When EventBridge emitted the event (ISO 8601).
+          examples: ["2026-12-31T10:15:30Z"]
+        region:
+          type: string
+          title: Region
+          description: The region the alarm is in (the registration's target region).
+          examples: ["eu-west-1"]
+        resources:
+          type: array
+          title: Resources
+          description: The alarm ARNs the event is about.
+          items:
+            type: string
+          examples: [["arn:aws:cloudwatch:eu-west-1:123456789012:alarm/high-cpu"]]
+        detail:
+          type: object
+          title: Detail
+          description: The CloudWatch alarm state change detail.
+          required: [alarmName, state]
+          properties:
+            alarmName:
+              type: string
+              title: Alarm name
+              description: The name of the alarm whose state changed.
+              examples: ["high-cpu"]
+            alarmArn:
+              type: string
+              title: Alarm ARN
+              description: The alarm's ARN, when the event carries it.
+              examples: ["arn:aws:cloudwatch:eu-west-1:123456789012:alarm/high-cpu"]
+            state:
+              type: object
+              title: New state
+              description: The state the alarm just entered.
+              required: [value]
+              properties:
+                value:
+                  type: string
+                  title: State
+                  description: OK, ALARM or INSUFFICIENT_DATA.
+                  enum: [OK, ALARM, INSUFFICIENT_DATA]
+                  examples: ["ALARM"]
+                reason:
+                  type: string
+                  title: Reason
+                  description: Why the alarm is in this state.
+                  examples: ["Threshold Crossed: 1 datapoint (85.0) was greater than the threshold (80.0)."]
+                timestamp:
+                  type: string
+                  title: State timestamp
+                  description: When the alarm entered this state (ISO 8601).
+                  examples: ["2026-12-31T10:15:00Z"]
+            previousState:
+              type: object
+              title: Previous state
+              description: The state the alarm was in before this change.
+              required: [value]
+              properties:
+                value:
+                  type: string
+                  title: State
+                  description: OK, ALARM or INSUFFICIENT_DATA.
+                  enum: [OK, ALARM, INSUFFICIENT_DATA]
+                  examples: ["OK"]
+                reason:
+                  type: string
+                  title: Reason
+                  description: Why the alarm was in this state.
+                  examples: ["Threshold Crossed: 1 datapoint (10.0) was less than the threshold (80.0)."]
+                timestamp:
+                  type: string
+                  title: State timestamp
+                  description: When the alarm entered the previous state (ISO 8601).
+                  examples: ["2026-12-31T09:15:00Z"]
+            configuration:
+              type: object
+              title: Alarm configuration
+              description: The alarm's configuration as AWS reports it (subset).
+              properties:
+                description:
+                  type: string
+                  title: Description
+                  description: The alarm's free-text description in CloudWatch.
+                  examples: ["CPU above 80% for 5 minutes"]
+    delivery:
+      mode: direct
+      # Dedup (IN5): EventBridge delivery is at-least-once and carries no
+      # delivery-id header, so the receiver dedupes redeliveries on the
+      # envelope `id` (lid-hooks `delivery_id` reads this declared field).
+      delivery_id_field: id
+      match:
+        # EventBridge carries the kind in the payload, not a header (IN7).
+        # Canonical key is `field` (lid-hooks normalized_match + profiles schema).
+        field: detail-type
+        value: CloudWatch Alarm State Change

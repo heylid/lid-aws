@@ -16,10 +16,20 @@ binds it.
   and URL parsing), `sts.rs`, `sso.rs` (IAM Identity Center), `state.rs` (the opaque state),
   `redact.rs`, `xml.rs`, `net.rs` (the `Host` trait the logic is written against), `util.rs`.
   `tests/`: AWS's SigV4 vectors.
+- `hooks-components/aws/src/lib.rs`: the hooks component (`lid:hooks-component@0.1.0`, slug `aws`):
+  EventBridge provisioning for `aws.cloudwatch_alarm` per target region (register/unregister/
+  status/list_targets), written against its own `HooksHost` trait with mocked-host unit tests.
+  It imports only `lid:hooks-component/host`; its secrets never appear (the slot credential is
+  applied host-side, the `{{lid:generated-secret}}` marker is substituted host-side).
+- `hooks/aws.yaml`: the hooks file (`hooks:` in `lid-extension.yaml`): `header-secret` signature
+  (`X-Lid-Secret`), component registration bound to the `aws` slot with `component_list` targets
+  persisted in the instance's `regions` parameter, and the `aws.cloudwatch_alarm` subset schema.
+  Guide and component contract: `docs/hooks.md`.
 - `setup.md`: the setup guide (`setup:` in `lid-extension.yaml`; at most 16 KiB, no templates, a
   `## Failures` section). Keep it true to the type's modes and fields and to what the sandbox
   refuses; `scripts/validate.py` checks its shape and `scripts/test-setup-guide.sh` tests that.
 - `wit/0.3.0/`: vendored from lid-credentials; never edit here (see `wit/README.md`).
+  `wit/hooks/hooks.wit`: `lid:hooks-component@0.1.0`, vendored from lid-extensions; never edit here.
 - `integrations/aws.yaml`, `files/`, `scripts/ecr-docker.sh`: the `aws` integration (format in
   lid-system-docs `docs/extensions.md`; `scripts/validate.py` checks it against `schemas/`).
 - `harness/`: wasmtime with typehost's linker and limits, a fake network (`src/lib.rs`), and the
@@ -35,7 +45,7 @@ binds it.
 scripts/test.sh                                       # build the component, run every test
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy --target wasm32-unknown-unknown -p lid-aws-type --locked -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p lid-aws-type -p lid-aws-hooks --locked -- -D warnings
 scripts/repro.sh                                      # two builds compared
 scripts/check-wit.sh <branch>                         # wit/0.3.0 vs lid-credentials'
 ```
