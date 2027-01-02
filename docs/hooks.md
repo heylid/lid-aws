@@ -27,7 +27,7 @@ What Lid creates in a region, named for the registration (`lid-<id>-…`):
    registration. The secret itself is never shown to the component or
    written in AWS by hand — Lid substitutes it host-side when it creates
    the connection.
-2. An **API destination** pointing at this registration's Lid endpoint
+2. An **API destination** whose invocation endpoint (`InvocationEndpoint`) is this registration's Lid endpoint
    (`POST /v1/source-deliveries/<instance>/<registration>`), using that
    connection.
 3. A **rule** matching every CloudWatch alarm state change:
@@ -106,7 +106,7 @@ EventBridge console (or CLI):
 
 1. **Connections → Create**: name it anything, authorization type
    **API key**, header name `X-Lid-Secret`, value the secret Lid showed.
-2. **API destinations → Create**: endpoint = the Lid URL, method `POST`,
+2. **API destinations → Create**: invocation endpoint (`InvocationEndpoint`) = the Lid URL, method `POST`,
    the connection above.
 3. **Rules → Create**: event pattern
    `{"source":["aws.cloudwatch"],"detail-type":["CloudWatch Alarm State Change"]}`,
