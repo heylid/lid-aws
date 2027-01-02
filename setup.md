@@ -54,7 +54,10 @@ Source: [The confused deputy problem](https://docs.aws.amazon.com/IAM/latest/Use
 2. Choose **Access keys** (or **Command line or programmatic access**). Under **AWS IAM Identity
    Center credentials** it shows the `SSO Start URL` and `SSO Region`.
 3. In Lid give: the start URL (`https://<name>.awsapps.com/start`, other forms are refused),
-   the SSO Region (for example `us-east-1`), the 12-digit account ID and the role name.
+   the SSO Region shown alongside it on that same Access keys page (for example `us-east-1`):
+   the Region where IAM Identity Center is enabled, not necessarily the Region you want to
+   work in. After sign-in the credential can be used in other Regions; the integration's
+   **Default region** is separate. Also give the 12-digit account ID and the role name.
 4. Lid shows a code and a link (`https://device.sso.<region>.amazonaws.com`). Open it, check the
    code, approve. The code is valid for up to 30 minutes.
 
@@ -149,6 +152,7 @@ Docker's automatic ECR login covers only this account's registry in the default 
 | Connect refuses a field: access key ID not `AKIA...`, secret not 40 characters, bad role ARN, start URL not `https://<name>.awsapps.com/start` | A typo or the wrong kind of value. `ASIA...` keys are temporary and are refused. Copy the values again. |
 | `InvalidClientTokenId`, `SignatureDoesNotMatch` when connecting | The key ID or secret is wrong, or the key is deactivated or deleted. Create a new key. |
 | `AccessDenied` on `sts:AssumeRole` | The role's trust policy doesn't allow the user, the external ID differs, or the user's policy lacks `sts:AssumeRole` on the role. |
+| `Starting the IAM Identity Center sign-in: AWS did not accept the start URL and IAM Identity Center region (400 invalid_request)` | The start URL and SSO Region do not belong together: a Region where that Identity Center isn't enabled, or a start URL from a different instance. Copy both values from the same Access keys / programmatic-access page — SSO Start URL and SSO Region are shown together there. |
 | Device sign-in times out or `expired_token` | The code expired (30 minutes at most). Start again. |
 | Credential shows it needs **Sign in again** | The IAM Identity Center sign-in lapsed, or AWS refused the credential. Sign in again, or replace the keys. |
 | `AccessDeniedException` calling a model | The identity can't invoke it (check the policy and the profile's Regions), the Anthropic form is not done, the Marketplace subscription is still completing (up to 15 minutes) or failed for lack of permission, or an SCP blocks the Region. |

@@ -71,7 +71,9 @@ endpoint, whose session tokens are valid in every region, opt-in ones included (
   `RoleArn`, `RoleSessionName`, `DurationSeconds=3600`, `ExternalId` if set), signed with the
   keys; then `GetCallerIdentity` signed with the session.
 - **`sso`:** `POST https://oidc.<sso_region>.amazonaws.com/client/register` (a public client,
-  scope `sso:account:access`), then `/device_authorization` with the start URL; returns a
+  scope `sso:account:access`), then `/device_authorization` at that region's endpoint with
+  the start URL (AWS refuses the start URL + region pair when they do not belong together);
+  returns a
   `device-code` step (the user code, the verification URL, the interval at least 5 s, the
   expiry at most 30 minutes). The verification URL must be `https://device.sso.<sso_region>.amazonaws.com`,
   then nothing, a path or a query (no port, user info or fragment): `verificationUriComplete`,

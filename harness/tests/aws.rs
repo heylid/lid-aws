@@ -1837,7 +1837,8 @@ fn the_component_imports_only_the_host_interface() {
     assert!(n.instances <= 8 && n.memories == 1, "{n:?}");
 }
 
-/// AWS refusing the start URL, or the account and role, says which input, never its value.
+/// AWS refusing the start URL and IAM Identity Center region pair, or the account and role,
+/// says which input, never its value.
 #[test]
 fn sso_invalid_input_names_the_input_without_echoing_it() {
     let n = net(vec![
@@ -1849,7 +1850,14 @@ fn sso_invalid_input_names_the_input_without_echoing_it() {
     let (step, _) = harness().command(n, NOW, "connect", &sso_input(), None, None).unwrap();
     let Step::Error(e) = step else { panic!("{step:?}") };
     assert_eq!(e.kind, ErrorKind::Refused);
-    assert!(e.message.contains("did not accept the start URL"), "{}", e.message);
+    assert!(
+        e.message
+            .contains("did not accept the start URL and IAM Identity Center region"),
+        "{}",
+        e.message
+    );
+    assert!(e.message.contains("the start URL"), "{}", e.message);
+    assert!(e.message.contains("IAM Identity Center region"), "{}", e.message);
     assert!(!e.message.contains("1234567890"), "{}", e.message);
 }
 

@@ -144,9 +144,11 @@ fn throttled(r: &HttpResp) -> bool {
         .is_some_and(|v| NAMES.contains(&errortype_name(&v)))
 }
 
-/// `input` names what the user gave that this call sends (the start URL; the account and role),
-/// if any: AWS's `invalid_request` or 404 on such a call is a refusal of it (a choice: it could
-/// also be the type's own request, but the user can only change their input).
+/// `input` names what the user gave that this call sends (the start URL and IAM Identity
+/// Center region; the account and role), if any: AWS's `invalid_request` or 404 on such a
+/// call is a refusal of it (a choice: it could also be the type's own request, but the user
+/// can only change their input). This call sends the start URL to the endpoint of the
+/// region the user gave, so `invalid_request` refuses the pair, not the start URL alone.
 fn failure(red: &Redactor, what: &str, r: &HttpResp, input: Option<&str>) -> Fail {
     let (code, desc) = oauth_error(r);
     let code = red.clean(&code, 64);
@@ -283,7 +285,12 @@ pub fn start_device<H: Host>(
     let body = json!({"clientId": client.id, "clientSecret": client.secret, "startUrl": start_url});
     let r = post_json(h, red, WHAT, region, "/device_authorization", body)?;
     if r.status != 200 {
-        return Err(failure(red, WHAT, &r, Some("the start URL")));
+        return Err(failure(
+            red,
+            WHAT,
+            &r,
+            Some("the start URL and IAM Identity Center region"),
+        ));
     }
     let d: R = parse(WHAT, &r)?;
     let url = match d.verification_uri_complete {
