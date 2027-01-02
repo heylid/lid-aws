@@ -151,7 +151,16 @@ target as this credential. It needs, in each region: `events:CreateConnection`,
 `events:DeleteApiDestination`, `events:PutRule`, `events:DescribeRule`, `events:DeleteRule`,
 `events:PutTargets` and `events:RemoveTargets` (resource `"*"` is the simple form; several
 create actions take no resource ARN), plus `ec2:DescribeRegions` on `"*"` so the region
-picker can list the account's enabled regions. The full guide — including the manual
+picker can list the account's enabled regions. Install also ensures one shared IAM role,
+`lid-eventbridge-api-destination-invocation`, that EventBridge assumes to call the API
+destinations: the credential needs `iam:GetRole`, `iam:PutRolePolicy` and `iam:PassRole` on
+that role's ARN (`arn:aws:iam::<account>:role/lid-eventbridge-api-destination-invocation`;
+`arn:aws-us-gov:…` or `arn:aws-cn:…` in those partitions), and `iam:CreateRole` on `"*"` (a
+role that does not exist yet cannot be scoped to). If the role is missing Lid creates it,
+trusting only `events.amazonaws.com`, with an inline policy allowing
+`events:InvokeApiDestination` on `arn:<partition>:events:*:<account>:api-destination/*`;
+it is shared across registrations and is **not** deleted on uninstall. Pre-creating it with
+the same trust and policy also works. The full guide — including the manual
 endpoint alternative, where you create the same EventBridge resources yourself against a
 Lid manual endpoint instead — is the hooks guide in this repository (`docs/hooks.md`),
 summarised on the instance's Webhooks page.
@@ -176,7 +185,7 @@ actions there.
 | A model call is refused because the model can't be invoked on demand and needs an inference profile | Use the inference profile id (for example with a `us.`, `eu.` or `global.` prefix) as the model. |
 | `lid_refused` in the sandbox | A call Lid never signs (see above). Use a credential for the other role, or another approach. |
 | A request to another Region or account's ECR needs login | Do it by hand: `aws ecr get-login-password --region <region> \| docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`. |
-| Webhook install fails with `permission_denied` (`AccessDeniedException`) | The credential lacks an EventBridge action above in that Region (or `ec2:DescribeRegions`). Add it, or use a manual endpoint in that Region. |
+| Webhook install fails with `permission_denied` (`AccessDeniedException`) | The credential lacks an EventBridge action above in that Region, an IAM action for the invocation role (`iam:GetRole`/`iam:CreateRole`/`iam:PutRolePolicy`/`iam:PassRole`), or `ec2:DescribeRegions`. Add it, or use a manual endpoint in that Region. |
 | The alarm region picker shows only one Region, or falls back to manual entry | Few Regions are enabled/opted-in for the account, or the credential lacks `ec2:DescribeRegions` (needed to list Regions for every mode, `sso` included). Allow it, or enter Regions manually. |
 | A manual alarm endpoint stays `pending` | No delivery yet, or the connection's `X-Lid-Secret` API-key header name/value differs from what Lid showed. Re-check them in that Region. |
 
