@@ -38,7 +38,7 @@ What Lid creates in a region, named for the registration (`lid-<id>-…`):
 
 Install, status checks and uninstall run as your credential, so it needs
 EventBridge permissions in each selected region, plus `ec2:DescribeRegions`
-to list operable regions for a static or assume-role credential:
+to list operable regions — for every credential mode, SSO included:
 
 ```json
 {
@@ -79,14 +79,22 @@ from the sandbox credential — is the least-privilege option; for `role`
 credentials the user's identity also needs `sts:AssumeRole` on the role, as
 usual.
 
-## IAM Identity Center (SSO) credentials: one region
+## IAM Identity Center (SSO) credentials
 
-An SSO credential's temporary keys come from one sign-in, and Lid offers
-exactly one operable region for it: the credential's configured (IAM
-Identity Center) region. The picker shows only that region. If your alarms
-live in other regions, connect a second credential for the webhook — an
-access-key (`keys`) or assumed-role (`role`) credential finds every region
-the account has enabled — or use the manual endpoint below in each region.
+An SSO credential lists regions exactly like a `keys` or `role` credential:
+the picker offers every region enabled (opted-in) for the account that this
+credential can see, not just the credential's configured IAM Identity
+Center region. That configured region is only the hint that selects the EC2
+endpoint used for the listing (`us-east-1` for the standard partition,
+`us-gov-west-1` for GovCloud, `cn-north-1` for China); it never limits the
+offered set.
+
+Two consequences worth knowing. The listing needs `ec2:DescribeRegions`;
+without it the listing fails and the picker falls back to manual region
+entry. And the listing makes no per-region EventBridge probe (that would
+need side-effectful calls), so being listed is not a promise the credential
+may write there: install in a region can still fail with `permission_denied`
+if the SSO permission set lacks the EventBridge actions in that region.
 
 ## Manual endpoint alternative
 
@@ -113,7 +121,7 @@ for you. (The role-mode `aws` credential's sandbox signing is unaffected.)
 | What you see | Cause and fix |
 |---|---|
 | Install fails with `permission_denied` | The credential lacks one of the EventBridge actions above in that region (or `ec2:DescribeRegions` for the picker). Add it (the error names the AWS code, e.g. `AccessDeniedException`). |
-| The region picker shows only one region | An SSO credential: only its configured region is operable. Use a `keys`/`role` credential for multi-region alarms. |
+| The region picker shows few or no regions, or falls back to manual entry | The account has few regions enabled/opted-in, or the credential lacks `ec2:DescribeRegions` (the listing is needed for every mode, SSO included). Allow it, or enter regions manually. |
 | `validation_failed` on install | The endpoint or region Lid passed was malformed — retry; if it persists, report it with the region name. |
 | Refresh shows a region `missing` | Someone deleted the rule or destination in AWS. Press Install again to recreate, or Uninstall to forget it. |
 | Alarms fire for some regions only | Each region is its own registration: check the Webhooks page per region, and that the rule there is `ENABLED`. |
@@ -147,16 +155,22 @@ registration secret. Inputs (JSON object; aliases accepted):
   `{"status":"installed","destination":{"name":…,"state":…},"rule":{…}}`
   or `{"status":"missing","missing":["destination"|"rule"]}`.
 - `list_targets`: `credential` (or top-level fields) with the slot
-  credential's non-secret `mode` (`keys`/`role`/`sso`) and, for SSO,
-  `sso_region` (aliases `credential_region`, `configured_region`). An
-  explicit `mode` always wins; `account_id`/`start_url` mark SSO only when
-  no mode was sent. SSO → singleton
-  `{"targets":[{"id":<region>,"label":<region>}],"source":"sso_configured_region"}`;
-  otherwise `ec2:DescribeRegions` (home region `us-east-1`, `us-gov-west-1`
-  for `aws-us-gov`, `cn-north-1` on `amazonaws.com.cn` for `aws-cn`) filtered
-  to enabled regions (`optInStatus` `opt-in-not-required` — enabled by
-  default — or `opted-in`; `not-opted-in` regions are excluded), sorted:
+  credential's non-secret `mode` (`keys`/`role`/`sso`; also echoed back as
+  `mode` when sent) and, for SSO, `sso_region` (aliases
+  `credential_region`, `configured_region`). Every mode — SSO, keys, role
+  and unknown — returns the account's enabled regions via
+  `ec2:DescribeRegions` (home region `us-east-1`, `us-gov-west-1` for
+  `aws-us-gov` or a `us-gov-*` hint, `cn-north-1` on `amazonaws.com.cn` for
+  `aws-cn` or a `cn-*` hint; the SSO configured region, when sent, is only
+  that home-region/partition hint), filtered to enabled regions
+  (`optInStatus` `opt-in-not-required` — enabled by default — or `opted-in`;
+  `not-opted-in` regions are excluded), deduped and sorted:
   `{"targets":[{"id":…,"label":…}],"source":"ec2_describe_regions"}`.
+  There is no per-region permission probe: a listed region can still fail
+  `permission_denied` at install. A `DescribeRegions` failure (e.g. no
+  `ec2:DescribeRegions`) is returned as the mapped error, for profiles to
+  fall back to manual entry. EventBridge calls carry
+  `X-Amz-Target: AWSEvents.<op>`.
 
 Failures return `{"status":"failed","error_category":<category>,"error":
 {"category":…,"code":<AWS code>,"message":<truncated>,"http_status":…}}`

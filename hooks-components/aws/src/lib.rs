@@ -13,8 +13,10 @@
 //! APIs below take names, not ARNs). `unregister` deletes in reverse order
 //! and tolerates 404s; `status` describes destination and rule (EventBridge
 //! has no describe-connection call); `list_targets` returns operable regions
-//! — the SSO credential's configured region alone, or the account's enabled
-//! regions (`ec2:DescribeRegions`) for a static / assume-role credential.
+//! — for every credential mode (SSO included) the account's enabled regions
+//! (`ec2:DescribeRegions`). An SSO credential's configured region is only
+//! the hint that picks the `DescribeRegions` endpoint's partition, never
+//! the offered set (this supersedes Decision 20's SSO singleton).
 //!
 //! The bound `aws` credential slot is applied host-side by lid-extensions
 //! (SigV4), so every request here is a plain unsigned EventBridge/EC2 call
@@ -474,9 +476,12 @@ fn dns_suffix(region: &str) -> &'static str {
 }
 
 /// One EventBridge JSON-1.1 call: `POST https://events.{region}.<suffix>/`
-/// with `X-Amz-Target: AmazonEventBridge.<op>`.
+/// with `X-Amz-Target: AWSEvents.<op>` (EventBridge's JSON-1.1 protocol
+/// namespace, as in the AWS CLI's `events` service model — the long-form
+/// `<service-name>.*` spelling is not a real target and AWS answers
+/// `UnknownOperationException`).
 fn events<H: HooksHost>(h: &mut H, region: &str, op: &str, body: Value) -> Result<Value, OpError> {
-    let what = format!("AmazonEventBridge.{op}");
+    let what = format!("AWSEvents.{op}");
     let req = HttpReq {
         method: "POST".into(),
         url: format!("https://events.{region}.{}/", dns_suffix(region)),
@@ -939,41 +944,21 @@ fn ec2_error(what: &str, r: &HttpResp) -> OpError {
 }
 
 fn list_targets<H: HooksHost>(h: &mut H, input: &Value) -> String {
+    // Every credential mode — SSO, static keys, assume-role, and unknown —
+    // lists the account's enabled regions this credential can see. There is
+    // no per-region permission probing (that would need side-effectful
+    // EventBridge calls): the enabled-region set is the offered set, and a
+    // region the credential may not write to still surfaces its
+    // `permission_denied` at install time, per region. (This supersedes
+    // Decision 20's SSO singleton: SSO session credentials can sign any
+    // region, so the configured SSO region is only an endpoint hint below.)
     let mode = cred_mode(input);
     let sso_region = sso_region_of(input);
-    let sso_hint = lookup_str(input, &["account_id", "start_url"]).is_some();
-    // An explicit mode always wins: `keys`/`role` credentials also surface facts like
-    // `account_id`, and an instance `region` is not an SSO configured region. The SSO
-    // hints below only apply when profiles sent no mode at all.
-    let is_sso = match mode.as_deref() {
-        Some("sso") => true,
-        Some(_) => false,
-        None => (sso_region.is_some() && sso_hint) || lookup_str(input, &["sso_region"]).is_some(),
-    };
-    if is_sso {
-        // SSO: the credential's configured region is the only operable one
-        // (Decision 20); no AWS call is made (or needed).
-        let Some(region) = sso_region else {
-            return error_json(
-                None,
-                &OpError::validation(
-                    "sso_region: required for an SSO credential (its configured region is the only operable region)",
-                ),
-            );
-        };
-        if !is_region(&region) {
-            return error_json(Some(&region), &OpError::validation("sso_region: must be an AWS region"));
-        }
-        return json!({
-            "targets": [{ "id": region, "label": region }],
-            "source": "sso_configured_region",
-            "mode": "sso",
-        })
-        .to_string();
-    }
-    // Static / assume-role (and unknown): the account's enabled regions. The
-    // EC2 endpoint only needs a home region in the credential's partition:
-    // GovCloud and China use their own.
+    // The EC2 endpoint only needs a home region in the credential's
+    // partition: GovCloud and China use their own, everything else
+    // (including a standard-partition SSO hint such as `eu-west-1`) uses
+    // `us-east-1`. A `sso_region`/`partition` hint selects the partition;
+    // it never limits the listed targets.
     let partition = lookup_str(input, &["partition"]).unwrap_or_default();
     let hint = sso_region.as_deref().unwrap_or("");
     let gov = partition == "aws-us-gov" || hint.starts_with("us-gov-");
@@ -1188,10 +1173,10 @@ mod tests {
         assert_eq!(
             h.targets(),
             [
-                "AmazonEventBridge.CreateConnection",
-                "AmazonEventBridge.CreateApiDestination",
-                "AmazonEventBridge.PutRule",
-                "AmazonEventBridge.PutTargets",
+                "AWSEvents.CreateConnection",
+                "AWSEvents.CreateApiDestination",
+                "AWSEvents.PutRule",
+                "AWSEvents.PutTargets",
             ]
         );
         for r in &h.requests {
@@ -1260,11 +1245,11 @@ mod tests {
         assert_eq!(
             h.targets(),
             [
-                "AmazonEventBridge.CreateConnection",
-                "AmazonEventBridge.CreateApiDestination",
-                "AmazonEventBridge.PutRule",
-                "AmazonEventBridge.DeleteApiDestination",
-                "AmazonEventBridge.DeleteConnection",
+                "AWSEvents.CreateConnection",
+                "AWSEvents.CreateApiDestination",
+                "AWSEvents.PutRule",
+                "AWSEvents.DeleteApiDestination",
+                "AWSEvents.DeleteConnection",
             ]
         );
     }
@@ -1321,10 +1306,10 @@ mod tests {
         assert_eq!(
             h.targets(),
             [
-                "AmazonEventBridge.RemoveTargets",
-                "AmazonEventBridge.DeleteRule",
-                "AmazonEventBridge.DeleteApiDestination",
-                "AmazonEventBridge.DeleteConnection",
+                "AWSEvents.RemoveTargets",
+                "AWSEvents.DeleteRule",
+                "AWSEvents.DeleteApiDestination",
+                "AWSEvents.DeleteConnection",
             ]
         );
         assert_eq!(h.body(0), json!({ "Rule": "lid-reg-2-rule", "Ids": [TARGET_ID] }));
@@ -1398,21 +1383,107 @@ mod tests {
         assert!(out.get("destination").is_none());
     }
 
+    fn describe_regions_resp(xml: &str) -> Result<HttpResp, String> {
+        Ok(HttpResp {
+            status: 200,
+            headers: vec![],
+            body: xml.as_bytes().to_vec(),
+        })
+    }
+
+    fn target_ids(out: &Value) -> Vec<&str> {
+        out["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect()
+    }
+
     #[test]
-    fn list_targets_sso_is_the_configured_region_alone() {
+    fn list_targets_sso_lists_enabled_regions_from_describe_regions() {
+        // SSO is no longer the configured-region singleton (Decision 20
+        // superseded): like every mode it lists the account's enabled
+        // regions via EC2 — sorted, deduped, `not-opted-in` excluded. A
+        // missing `sso_region` is fine too: it was only an endpoint hint.
+        let xml = "\
+            <DescribeRegionsResponse><regionInfo>\
+            <item><optInStatus>opted-in</optInStatus><regionName>eu-west-1</regionName><regionState>enabled</regionState></item>\
+            <item><optInStatus>opt-in-not-required</optInStatus><regionName>us-east-1</regionName><regionState>enabled</regionState></item>\
+            <item><regionName>eu-south-2</regionName><optInStatus>not-opted-in</optInStatus><regionState>disabled</regionState></item>\
+            <item><regionName>ap-south-1</regionName><regionState>enabled</regionState></item>\
+            <item><optInStatus>opted-in</optInStatus><regionName>eu-west-1</regionName><regionState>enabled</regionState></item>\
+            </regionInfo></DescribeRegionsResponse>";
         for input in [
             json!({ "credential": { "mode": "sso", "sso_region": "eu-west-1" } }).to_string(),
             json!({ "credential_mode": "sso", "sso_region": "ap-south-1" }).to_string(),
+            json!({ "credential": { "mode": "sso" } }).to_string(),
         ] {
-            let (out, h) = run("list_targets", &input, vec![]);
-            assert!(h.requests.is_empty(), "SSO listing must not call AWS: {input}");
-            let id = out["targets"][0]["id"].as_str().unwrap();
-            assert!(is_region(id));
-            assert_eq!(out["source"], "sso_configured_region");
+            let (out, h) = run("list_targets", &input, vec![describe_regions_resp(xml)]);
+            assert_eq!(h.requests.len(), 1, "SSO listing asks EC2: {input}");
+            assert_eq!(
+                h.requests[0].url, "https://ec2.us-east-1.amazonaws.com/?Action=DescribeRegions&Version=2016-11-15",
+                "{input}"
+            );
+            assert_eq!(out["source"], "ec2_describe_regions", "{input}");
+            assert_eq!(out["mode"], "sso", "{input}");
+            assert_eq!(target_ids(&out), ["ap-south-1", "eu-west-1", "us-east-1"], "{input}");
         }
-        let (out, h) = run("list_targets", r#"{"credential":{"mode":"sso"}}"#, vec![]);
-        assert_eq!(out["error_category"], "validation_failed");
-        assert!(h.requests.is_empty());
+    }
+
+    #[test]
+    fn list_targets_sso_home_hint_selects_the_partition_ec2_endpoint() {
+        // The SSO configured region only chooses the DescribeRegions
+        // endpoint's partition: GovCloud and China hints go to their own
+        // EC2 home (a standard hint such as eu-west-1 uses us-east-1, above).
+        let xml = "\
+            <regionInfo>\
+            <item><optInStatus>opt-in-not-required</optInStatus><regionName>us-gov-west-1</regionName></item>\
+            </regionInfo>";
+        let (out, h) = run(
+            "list_targets",
+            r#"{"credential":{"mode":"sso","sso_region":"us-gov-west-1"}}"#,
+            vec![describe_regions_resp(xml)],
+        );
+        assert_eq!(
+            h.requests[0].url,
+            "https://ec2.us-gov-west-1.amazonaws.com/?Action=DescribeRegions&Version=2016-11-15"
+        );
+        assert_eq!(target_ids(&out), ["us-gov-west-1"]);
+        let xml = "\
+            <regionInfo>\
+            <item><optInStatus>opt-in-not-required</optInStatus><regionName>cn-north-1</regionName></item>\
+            </regionInfo>";
+        let (out, h) = run(
+            "list_targets",
+            r#"{"credential":{"mode":"sso","sso_region":"cn-north-1"}}"#,
+            vec![describe_regions_resp(xml)],
+        );
+        assert_eq!(
+            h.requests[0].url,
+            "https://ec2.cn-north-1.amazonaws.com.cn/?Action=DescribeRegions&Version=2016-11-15"
+        );
+        assert_eq!(target_ids(&out), ["cn-north-1"]);
+    }
+
+    #[test]
+    fn list_targets_sso_describe_regions_error_propagates() {
+        // No SSO shortcut on failure either: the EC2 error is returned as the
+        // mapped category, so lid-profiles can fall back to manual entry.
+        let xml =
+            "<Response><Errors><Error><Code>AccessDenied</Code><Message>denied</Message></Error></Errors></Response>";
+        let (out, h) = run(
+            "list_targets",
+            r#"{"credential":{"mode":"sso","sso_region":"eu-west-1"}}"#,
+            vec![Ok(HttpResp {
+                status: 403,
+                headers: vec![],
+                body: xml.as_bytes().to_vec(),
+            })],
+        );
+        assert_eq!(h.requests.len(), 1);
+        assert_eq!(out["error_category"], "permission_denied");
+        assert_eq!(out["error"]["code"], "AccessDenied");
     }
 
     #[test]
@@ -1506,12 +1577,12 @@ mod tests {
         assert_eq!(
             h.targets(),
             [
-                "AmazonEventBridge.CreateConnection",
-                "AmazonEventBridge.ListConnections",
-                "AmazonEventBridge.CreateApiDestination",
-                "AmazonEventBridge.DescribeApiDestination",
-                "AmazonEventBridge.PutRule",
-                "AmazonEventBridge.PutTargets",
+                "AWSEvents.CreateConnection",
+                "AWSEvents.ListConnections",
+                "AWSEvents.CreateApiDestination",
+                "AWSEvents.DescribeApiDestination",
+                "AWSEvents.PutRule",
+                "AWSEvents.PutTargets",
             ]
         );
         assert_eq!(h.body(1), json!({ "NamePrefix": "lid-reg-2-conn" }));
@@ -1536,15 +1607,16 @@ mod tests {
             ],
         );
         assert_eq!(out["status"], "installed", "{out}");
-        assert_eq!(h.targets()[3], "AmazonEventBridge.DeleteApiDestination");
-        assert_eq!(h.targets()[4], "AmazonEventBridge.CreateApiDestination");
+        assert_eq!(h.targets()[3], "AWSEvents.DeleteApiDestination");
+        assert_eq!(h.targets()[4], "AWSEvents.CreateApiDestination");
         assert_eq!(h.body(6)["Targets"][0]["Arn"], "arn:new");
     }
 
     #[test]
     fn list_targets_explicit_keys_mode_wins_over_sso_hints() {
-        // account_id/sso_region facts on a keys credential must not turn the
-        // listing into the SSO singleton: an explicit mode always wins.
+        // account_id/sso_region facts on a keys credential must not change
+        // the listing: every mode lists enabled regions via EC2, and an
+        // explicit `keys` mode is reported back as such.
         let xml = "\
             <regionInfo>\
             <item><optInStatus>opt-in-not-required</optInStatus><regionName>us-east-1</regionName></item>\
@@ -1559,7 +1631,8 @@ mod tests {
                 body: xml.as_bytes().to_vec(),
             })],
         );
-        assert_eq!(h.requests.len(), 1, "EC2 is asked, not the SSO singleton");
+        assert_eq!(h.requests.len(), 1, "EC2 is asked for enabled regions");
+        assert_eq!(out["mode"], "keys");
         assert_eq!(out["source"], "ec2_describe_regions");
         let ids: Vec<&str> = out["targets"]
             .as_array()
