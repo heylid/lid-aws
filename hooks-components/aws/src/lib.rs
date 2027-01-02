@@ -511,10 +511,7 @@ fn cleanup<H: HooksHost>(h: &mut H, region: &str, names: &Names, rule: bool, des
     // Reverse creation order; Force removes a rule with any target attached.
     let steps: Vec<(&str, Value)> = [
         rule.then_some(("DeleteRule", json!({ "Name": names.rule, "Force": true }))),
-        destination.then_some((
-            "DeleteApiDestination",
-            json!({ "ApiDestinationName": names.destination }),
-        )),
+        destination.then_some(("DeleteApiDestination", json!({ "Name": names.destination }))),
         connection.then_some(("DeleteConnection", json!({ "Name": names.connection }))),
     ]
     .into_iter()
@@ -594,7 +591,7 @@ fn create_destination<H: HooksHost>(
     let body = json!({
         "Name": names.destination,
         "ConnectionArn": conn_arn,
-        "Endpoint": endpoint,
+        "InvocationEndpoint": endpoint,
         "HttpMethod": "POST",
     });
     match events(h, region, "CreateApiDestination", body.clone()) {
@@ -616,15 +613,10 @@ fn create_destination<H: HooksHost>(
             else {
                 return Err(e);
             };
-            if field(&existing, &["Endpoint"]).is_none_or(|ep| ep == endpoint) {
+            if field(&existing, &["InvocationEndpoint", "Endpoint"]).is_none_or(|ep| ep == endpoint) {
                 return Ok(arn);
             }
-            match events(
-                h,
-                region,
-                "DeleteApiDestination",
-                json!({ "ApiDestinationName": names.destination }),
-            ) {
+            match events(h, region, "DeleteApiDestination", json!({ "Name": names.destination })) {
                 Ok(_) => match events(h, region, "CreateApiDestination", body) {
                     Ok(v) => arn_field(
                         &v,
@@ -753,10 +745,7 @@ fn unregister<H: HooksHost>(h: &mut H, input: &Value) -> String {
     let steps: [(&str, Value); 4] = [
         ("RemoveTargets", json!({ "Rule": names.rule, "Ids": [TARGET_ID] })),
         ("DeleteRule", json!({ "Name": names.rule })),
-        (
-            "DeleteApiDestination",
-            json!({ "ApiDestinationName": names.destination }),
-        ),
+        ("DeleteApiDestination", json!({ "Name": names.destination })),
         ("DeleteConnection", json!({ "Name": names.connection })),
     ];
     let mut first: Option<OpError> = None;
@@ -1193,10 +1182,12 @@ mod tests {
             json!({
                 "Name": "lid-reg-2-dest",
                 "ConnectionArn": "arn:aws:events:eu-west-1:123456789012:connection/lid-reg-2-conn",
-                "Endpoint": ENDPOINT,
+                "InvocationEndpoint": ENDPOINT,
                 "HttpMethod": "POST",
             })
         );
+        assert_eq!(h.body(1)["InvocationEndpoint"], ENDPOINT);
+        assert!(h.body(1).get("Endpoint").is_none(), "real member is InvocationEndpoint");
         assert_eq!(h.body(2)["Name"], "lid-reg-2-rule");
         assert_eq!(h.body(2)["EventPattern"], EVENT_PATTERN);
         assert_eq!(h.body(2)["State"], "ENABLED");
@@ -1314,7 +1305,7 @@ mod tests {
         );
         assert_eq!(h.body(0), json!({ "Rule": "lid-reg-2-rule", "Ids": [TARGET_ID] }));
         assert_eq!(h.body(1), json!({ "Name": "lid-reg-2-rule" }));
-        assert_eq!(h.body(2), json!({ "ApiDestinationName": "lid-reg-2-dest" }));
+        assert_eq!(h.body(2), json!({ "Name": "lid-reg-2-dest" }));
         // The connection ARN in the handle was reduced to its name.
         assert_eq!(h.body(3), json!({ "Name": "lid-reg-2-conn" }));
     }
@@ -1567,7 +1558,7 @@ mod tests {
                 ),
                 err(400, "ResourceAlreadyExistsException", "already exists"),
                 ok(&format!(
-                    r#"{{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:d","Endpoint":"{ENDPOINT}"}}"#
+                    r#"{{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:d","InvocationEndpoint":"{ENDPOINT}"}}"#
                 )),
                 ok("{}"),
                 ok(r#"{"FailedEntryCount":0}"#),
@@ -1598,7 +1589,7 @@ mod tests {
                 ok(r#"{"ConnectionArn":"arn:c"}"#),
                 err(400, "ResourceAlreadyExistsException", "already exists"),
                 ok(
-                    r#"{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:old","Endpoint":"https://hooks.example.test/stale"}"#,
+                    r#"{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:old","InvocationEndpoint":"https://hooks.example.test/stale"}"#,
                 ),
                 ok("{}"),
                 ok(r#"{"ApiDestinationArn":"arn:new"}"#),
