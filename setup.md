@@ -156,9 +156,12 @@ endpoint alternative, where you create the same EventBridge resources yourself a
 Lid manual endpoint instead — is the hooks guide in this repository (`docs/hooks.md`),
 summarised on the instance's Webhooks page.
 
-With an IAM Identity Center (`sso`) credential the picker offers only that credential's
-configured region: one region per SSO credential. For alarms in other regions connect a
-separate `keys` or `role` credential for the webhook (or use a manual endpoint per region).
+The region picker lists the regions enabled (opted-in) for the account for every credential
+mode, IAM Identity Center (`sso`) included: an SSO credential's configured region only chooses
+the endpoint used to list them, it does not limit the picker to that region. Listing needs
+`ec2:DescribeRegions` (without it the picker falls back to manual entry), and install can still
+fail with `permission_denied` in a listed Region if the credential lacks the EventBridge
+actions there.
 
 ## Failures
 
@@ -174,7 +177,7 @@ separate `keys` or `role` credential for the webhook (or use a manual endpoint p
 | `lid_refused` in the sandbox | A call Lid never signs (see above). Use a credential for the other role, or another approach. |
 | A request to another Region or account's ECR needs login | Do it by hand: `aws ecr get-login-password --region <region> \| docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com`. |
 | Webhook install fails with `permission_denied` (`AccessDeniedException`) | The credential lacks an EventBridge action above in that Region (or `ec2:DescribeRegions`). Add it, or use a manual endpoint in that Region. |
-| The alarm region picker shows only one Region | An SSO credential: only its configured Region is operable. Use a `keys`/`role` credential (or manual endpoints) for other Regions. |
+| The alarm region picker shows only one Region, or falls back to manual entry | Few Regions are enabled/opted-in for the account, or the credential lacks `ec2:DescribeRegions` (needed to list Regions for every mode, `sso` included). Allow it, or enter Regions manually. |
 | A manual alarm endpoint stays `pending` | No delivery yet, or the connection's `X-Lid-Secret` API-key header name/value differs from what Lid showed. Re-check them in that Region. |
 
 MCP source: [Understanding IAM for managed AWS MCP servers](https://aws.amazon.com/blogs/security/understanding-iam-for-managed-aws-mcp-servers).
