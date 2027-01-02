@@ -6,9 +6,12 @@
 //! EventBridge **connection** (API-key auth: the `X-Lid-Secret` header whose
 //! value is the `{{lid:generated-secret}}` marker — the host substitutes the
 //! Lid-generated registration secret host-side, so this guest never sees it),
-//! an **API destination** at the registration's Lid endpoint, a **rule**
+//! ensures the shared Lid **invocation role** EventBridge assumes to call API
+//! destinations (see `ensure_invocation_role`; never deleted here), an **API
+//! destination** at the registration's Lid endpoint, a **rule**
 //! matching every CloudWatch alarm state change, and a **target** binding
-//! rule to destination. The structured handle returned is
+//! rule to destination (carrying that role's ARN: real EventBridge refuses
+//! an API-destination target without one). The structured handle returned is
 //! `{connection, destination, rule}` (resource *names*: the describe/delete
 //! APIs below take names, not ARNs). `unregister` deletes in reverse order
 //! and tolerates 404s; `status` describes destination and rule (EventBridge
@@ -51,6 +54,13 @@ pub const SECRET_MARKER: &str = "{{lid:generated-secret}}";
 /// The PutTargets target id. Deterministic so `unregister` can remove the
 /// target from the handle's names alone.
 pub const TARGET_ID: &str = "lid-1";
+/// The shared invocation role EventBridge assumes to invoke Lid's API
+/// destinations (`events:InvokeApiDestination`). One per account (not per
+/// registration or region), ensured on every register and never deleted by
+/// unregister/cleanup: other registrations may still use it.
+pub const INVOCATION_ROLE_NAME: &str = "lid-eventbridge-api-destination-invocation";
+/// The inline policy ensured on [`INVOCATION_ROLE_NAME`] on every register.
+pub const INVOCATION_ROLE_POLICY_NAME: &str = "lid-invoke-api-destination";
 /// The EventBridge event pattern matching every CloudWatch alarm state
 /// change (OK, ALARM and INSUFFICIENT_DATA transitions alike).
 pub const EVENT_PATTERN: &str = r#"{"source":["aws.cloudwatch"],"detail-type":["CloudWatch Alarm State Change"]}"#;
@@ -539,6 +549,245 @@ fn arn_field(v: &Value, keys: &[&str], what: &str) -> Result<String, OpError> {
     })
 }
 
+/// Percent-encode a query value: only the RFC 3986 unreserved set passes
+/// through, everything else is `%XX` (uppercase hex).
+fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Percent-decode a query-encoded value (`%XX`; a raw `+` reads as a space,
+/// as in form encoding). `None` on a malformed escape.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hi = (*b.get(i + 1)? as char).to_digit(16)?;
+                let lo = (*b.get(i + 2)? as char).to_digit(16)?;
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `(partition, account)` from a connection ARN
+/// (`arn:<partition>:events:<region>:<account12>:connection/<name>`),
+/// validated strictly: the partition picks the IAM endpoint, and a shape
+/// we cannot verify is refused rather than guessed at.
+fn parse_connection_arn(arn: &str) -> Result<(String, String), OpError> {
+    let bad = || {
+        OpError::validation(
+            "CreateConnection: the answer is not an EventBridge connection ARN, so the invocation role cannot be ensured",
+        )
+    };
+    let parts: Vec<&str> = arn.split(':').collect();
+    if parts.len() != 6 || parts[0] != "arn" || parts[2] != "events" {
+        return Err(bad());
+    }
+    let partition = parts[1];
+    if !matches!(partition, "aws" | "aws-us-gov" | "aws-cn") || !is_region(parts[3]) {
+        return Err(bad());
+    }
+    let account = parts[4];
+    if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    match parts[5].strip_prefix("connection/") {
+        Some(name) if !name.is_empty() => Ok((partition.to_string(), account.to_string())),
+        _ => Err(bad()),
+    }
+}
+
+/// The global IAM endpoint host for a partition (botocore `endpoints.json`:
+/// the standard partition's IAM is global at `iam.amazonaws.com`, signed in
+/// `us-east-1` host-side; GovCloud and China have their own global hosts).
+fn iam_host(partition: &str) -> Option<&'static str> {
+    match partition {
+        "aws" => Some("iam.amazonaws.com"),
+        "aws-us-gov" => Some("iam.us-gov.amazonaws.com"),
+        "aws-cn" => Some("iam.cn-north-1.amazonaws.com.cn"),
+        _ => None,
+    }
+}
+
+/// The trust policy the invocation role is created with: EventBridge (and
+/// only EventBridge) may assume it, to invoke API destinations.
+fn invocation_trust_document() -> String {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "Service": "events.amazonaws.com" },
+            "Action": "sts:AssumeRole",
+        }],
+    })
+    .to_string()
+}
+
+/// The inline policy ensured on the invocation role on every register:
+/// invoke this account's API destinations in any region of the partition.
+fn invocation_policy_document(partition: &str, account: &str) -> String {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": "events:InvokeApiDestination",
+            "Resource": format!("arn:{partition}:events:*:{account}:api-destination/*"),
+        }],
+    })
+    .to_string()
+}
+
+/// Whether a trust document (decoded JSON) lets `events.amazonaws.com`
+/// assume the role with `sts:AssumeRole`.
+fn trust_allows_events(doc: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(doc) else {
+        return false;
+    };
+    let contains = |value: Option<&Value>, want: &str| match value {
+        Some(Value::String(s)) => s == want,
+        Some(Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(want)),
+        _ => false,
+    };
+    let statements: Vec<&Value> = match v.get("Statement") {
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(s) => vec![s],
+        None => vec![],
+    };
+    statements.iter().any(|s| {
+        s.get("Effect").and_then(Value::as_str) == Some("Allow")
+            && contains(
+                s.get("Principal").and_then(|p| p.get("Service")),
+                "events.amazonaws.com",
+            )
+            && contains(s.get("Action"), "sts:AssumeRole")
+    })
+}
+
+/// One IAM Query call: `GET https://<host>/?Action=<op>&Version=2010-05-08&…`
+/// with percent-encoded values (the unsigned request is signed host-side;
+/// the global IAM hosts are one of the typehost's signing-scope exceptions).
+/// Answers the XML body on 2xx; errors go through the shared XML error path
+/// (`AccessDenied` → `permission_denied`, `NoSuchEntity` → `not_found`, …).
+fn iam_call<H: HooksHost>(h: &mut H, host: &str, action: &str, params: &[(&str, String)]) -> Result<String, OpError> {
+    let what = format!("IAM.{action}");
+    let mut query = format!("Action={}&Version=2010-05-08", percent_encode(action));
+    for (k, v) in params {
+        query.push('&');
+        query.push_str(&percent_encode(k));
+        query.push('=');
+        query.push_str(&percent_encode(v));
+    }
+    let req = HttpReq {
+        method: "GET".into(),
+        url: format!("https://{host}/?{query}"),
+        headers: vec![],
+        body: vec![],
+    };
+    let r = send(h, &what, req)?;
+    if (200..300).contains(&r.status) {
+        return Ok(String::from_utf8_lossy(&r.body).into_owned());
+    }
+    Err(xml_error(&what, &r))
+}
+
+fn role_arn_from(xml: &str, partition: &str, account: &str) -> String {
+    xml_tag(xml, "Arn")
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("arn:{partition}:iam::{account}:role/{INVOCATION_ROLE_NAME}"))
+}
+
+/// The role named in a `GetRole` answer, but only when its trust document
+/// is the one Lid ensures: a role with our name but a different trust is
+/// not ours to mutate, so registration fails rather than rewriting it.
+fn verified_role_arn(xml: &str, partition: &str, account: &str) -> Result<String, OpError> {
+    let decoded = xml_tag(xml, "AssumeRolePolicyDocument")
+        .and_then(percent_decode)
+        .unwrap_or_default();
+    if !trust_allows_events(&decoded) {
+        return Err(OpError::validation(format!(
+            "IAM role {INVOCATION_ROLE_NAME} already exists but does not trust events.amazonaws.com with sts:AssumeRole; refusing to change a role Lid did not create"
+        )));
+    }
+    Ok(role_arn_from(xml, partition, account))
+}
+
+fn get_invocation_role<H: HooksHost>(h: &mut H, host: &str, partition: &str, account: &str) -> Result<String, OpError> {
+    let xml = iam_call(h, host, "GetRole", &[("RoleName", INVOCATION_ROLE_NAME.to_string())])?;
+    verified_role_arn(&xml, partition, account)
+}
+
+/// Ensure the shared invocation role exists with Lid's trust, converge its
+/// inline policy, and return its ARN for the PutTargets target. A missing
+/// role is created (trusting `events.amazonaws.com` only); an existing one
+/// with a foreign trust fails validation (see `verified_role_arn`). The
+/// role is shared across registrations and is never deleted here.
+fn ensure_invocation_role<H: HooksHost>(h: &mut H, partition: &str, account: &str) -> Result<String, OpError> {
+    let host = iam_host(partition).ok_or_else(|| {
+        OpError::validation(format!(
+            "CreateConnection: partition {partition} has no known IAM endpoint"
+        ))
+    })?;
+    let role_arn = match get_invocation_role(h, host, partition, account) {
+        Ok(arn) => arn,
+        Err(e) if e.code == "NoSuchEntity" => {
+            let created = iam_call(
+                h,
+                host,
+                "CreateRole",
+                &[
+                    ("RoleName", INVOCATION_ROLE_NAME.to_string()),
+                    ("AssumeRolePolicyDocument", invocation_trust_document()),
+                    ("Description", "Lid EventBridge API destinations".to_string()),
+                ],
+            );
+            match created {
+                Ok(xml) => role_arn_from(&xml, partition, account),
+                // A concurrent register created it first: read it back once
+                // (and hold it to the same trust check).
+                Err(e) if is_already_exists(&e) => get_invocation_role(h, host, partition, account).map_err(|_| e)?,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    iam_call(
+        h,
+        host,
+        "PutRolePolicy",
+        &[
+            ("RoleName", INVOCATION_ROLE_NAME.to_string()),
+            ("PolicyName", INVOCATION_ROLE_POLICY_NAME.to_string()),
+            ("PolicyDocument", invocation_policy_document(partition, account)),
+        ],
+    )?;
+    Ok(role_arn)
+}
+
 /// `CreateConnection`, returning the connection ARN. Names are deterministic
 /// per registration, so a retry after a crash (or a rollback delete that
 /// failed transiently) hits `ResourceAlreadyExistsException` instead of
@@ -657,7 +906,21 @@ fn register<H: HooksHost>(h: &mut H, input: &Value) -> String {
         Ok(arn) => arn,
         Err(e) => return fail(e),
     };
-    // 2. CreateApiDestination at the registration's Lid endpoint (adopted by
+    // 2. Ensure the shared invocation role EventBridge will assume for this
+    //    destination (partition/account come from the connection ARN). On
+    //    failure only the connection created above is rolled back — before
+    //    any destination/rule/target exists — and the role itself is never
+    //    deleted (it is shared and may pre-date this registration).
+    let role_arn = match parse_connection_arn(&conn_arn)
+        .and_then(|(partition, account)| ensure_invocation_role(h, &partition, &account))
+    {
+        Ok(arn) => arn,
+        Err(e) => {
+            cleanup(h, &region, &names, false, false, true);
+            return fail(e);
+        }
+    };
+    // 3. CreateApiDestination at the registration's Lid endpoint (adopted by
     //    name on a retry; see create_destination).
     let dest_arn = match create_destination(h, &region, &names, &conn_arn, &endpoint) {
         Ok(arn) => arn,
@@ -666,7 +929,7 @@ fn register<H: HooksHost>(h: &mut H, input: &Value) -> String {
             return fail(e);
         }
     };
-    // 3. PutRule matching all CloudWatch alarm state changes.
+    // 4. PutRule matching all CloudWatch alarm state changes.
     if let Err(e) = events(
         h,
         &region,
@@ -681,12 +944,13 @@ fn register<H: HooksHost>(h: &mut H, input: &Value) -> String {
         cleanup(h, &region, &names, false, true, true);
         return fail(e);
     }
-    // 4. PutTargets: rule -> destination.
+    // 5. PutTargets: rule -> destination. Real EventBridge requires RoleArn
+    //    for an API-destination target (the role ensured in step 2).
     let targets = match events(
         h,
         &region,
         "PutTargets",
-        json!({ "Rule": names.rule, "Targets": [{ "Id": TARGET_ID, "Arn": dest_arn }] }),
+        json!({ "Rule": names.rule, "Targets": [{ "Id": TARGET_ID, "Arn": dest_arn, "RoleArn": role_arn }] }),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -920,7 +1184,7 @@ fn enabled_regions(xml: &str) -> Vec<String> {
     out
 }
 
-fn ec2_error(what: &str, r: &HttpResp) -> OpError {
+fn xml_error(what: &str, r: &HttpResp) -> OpError {
     let xml = String::from_utf8_lossy(&r.body);
     let code = xml_tag(&xml, "Code")
         .map(clean_code)
@@ -973,7 +1237,7 @@ fn list_targets<H: HooksHost>(h: &mut H, input: &Value) -> String {
         Err(e) => return error_json(None, &e),
     };
     if !(200..300).contains(&r.status) {
-        return error_json(None, &ec2_error("DescribeRegions", &r));
+        return error_json(None, &xml_error("DescribeRegions", &r));
     }
     let xml = String::from_utf8_lossy(&r.body);
     let regions = enabled_regions(&xml);
@@ -1076,13 +1340,30 @@ mod tests {
             self.requests
                 .iter()
                 .map(|r| {
-                    r.headers
-                        .iter()
-                        .find(|(k, _)| k == "x-amz-target")
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_else(|| r.method.clone())
+                    if let Some((_, v)) = r.headers.iter().find(|(k, _)| k == "x-amz-target") {
+                        return v.clone();
+                    }
+                    // IAM Query calls ride GET ?Action=… (no x-amz-target).
+                    if let Some(q) = r.url.split('?').nth(1) {
+                        for pair in q.split('&') {
+                            if let Some(action) = pair.strip_prefix("Action=") {
+                                return format!("IAM.{action}");
+                            }
+                        }
+                    }
+                    r.method.clone()
                 })
                 .collect()
+        }
+        fn query_param(&self, i: usize, key: &str) -> String {
+            let url = &self.requests[i].url;
+            let q = url.split('?').nth(1).unwrap_or("");
+            for pair in q.split('&') {
+                if let Some(v) = pair.strip_prefix(&format!("{key}=")) {
+                    return percent_decode(v).unwrap_or_default();
+                }
+            }
+            String::new()
         }
         fn body(&self, i: usize) -> Value {
             serde_json::from_slice(&self.requests[i].body).unwrap_or(Value::Null)
@@ -1115,6 +1396,65 @@ mod tests {
         })
     }
 
+    fn xml_ok(body: &str) -> Result<HttpResp, String> {
+        Ok(HttpResp {
+            status: 200,
+            headers: vec![("content-type".into(), "text/xml".into())],
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    fn iam_err(status: u16, code: &str, message: &str) -> Result<HttpResp, String> {
+        Ok(HttpResp {
+            status,
+            headers: vec![],
+            body: format!(
+                "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error><RequestId>req-1</RequestId></ErrorResponse>"
+            )
+            .into_bytes(),
+        })
+    }
+
+    const ACCOUNT: &str = "123456789012";
+    fn role_arn(partition: &str) -> String {
+        format!("arn:{partition}:iam::{ACCOUNT}:role/{INVOCATION_ROLE_NAME}")
+    }
+    fn trust_doc(service: &str) -> String {
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{ "Effect": "Allow", "Principal": { "Service": service }, "Action": "sts:AssumeRole" }],
+        })
+        .to_string()
+    }
+    fn get_role_ok(partition: &str, trust: &str) -> Result<HttpResp, String> {
+        xml_ok(&format!(
+            "<GetRoleResponse><GetRoleResult><Role><RoleName>{INVOCATION_ROLE_NAME}</RoleName><Arn>{}</Arn><AssumeRolePolicyDocument>{}</AssumeRolePolicyDocument></Role></GetRoleResult></GetRoleResponse>",
+            role_arn(partition),
+            percent_encode(trust)
+        ))
+    }
+    fn create_role_ok(partition: &str) -> Result<HttpResp, String> {
+        xml_ok(&format!(
+            "<CreateRoleResponse><CreateRoleResult><Role><RoleName>{INVOCATION_ROLE_NAME}</RoleName><Arn>{}</Arn></Role></CreateRoleResult></CreateRoleResponse>",
+            role_arn(partition)
+        ))
+    }
+    fn put_role_policy_ok() -> Result<HttpResp, String> {
+        xml_ok(
+            "<PutRolePolicyResponse><ResponseMetadata><RequestId>req-1</RequestId></ResponseMetadata></PutRolePolicyResponse>",
+        )
+    }
+    fn conn_arn(partition: &str, region: &str) -> String {
+        format!("arn:{partition}:events:{region}:{ACCOUNT}:connection/lid-reg-2-conn")
+    }
+    /// The IAM responses + the requests they add, for an already-existing role.
+    fn existing_role(partition: &str) -> Vec<Result<HttpResp, String>> {
+        vec![
+            get_role_ok(partition, &invocation_trust_document()),
+            put_role_policy_ok(),
+        ]
+    }
+
     const ENDPOINT: &str = "https://hooks.example.test/v1/source-deliveries/inst-1/reg-2";
 
     fn register_input() -> String {
@@ -1135,6 +1475,9 @@ mod tests {
 
     #[test]
     fn register_creates_connection_destination_rule_target_in_order() {
+        // Missing invocation role: GetRole answers NoSuchEntity, Lid creates
+        // the shared role (trusting events.amazonaws.com only), puts the
+        // invoke policy, then continues — and PutTargets carries RoleArn.
         let (out, h) = run(
             "register",
             &register_input(),
@@ -1142,6 +1485,13 @@ mod tests {
                 ok(
                     r#"{"Name":"lid-reg-2-conn","ConnectionArn":"arn:aws:events:eu-west-1:123456789012:connection/lid-reg-2-conn"}"#,
                 ),
+                iam_err(
+                    404,
+                    "NoSuchEntity",
+                    "The Role with name lid-eventbridge-api-destination-invocation cannot be found.",
+                ),
+                create_role_ok("aws"),
+                put_role_policy_ok(),
                 ok(
                     r#"{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:aws:events:eu-west-1:123456789012:api-destination/lid-reg-2-dest"}"#,
                 ),
@@ -1149,7 +1499,7 @@ mod tests {
                 ok(r#"{"FailedEntryCount":0,"FailedEntries":[]}"#),
             ],
         );
-        assert_eq!(out["status"], "installed");
+        assert_eq!(out["status"], "installed", "{out}");
         assert_eq!(out["target"], "eu-west-1");
         assert_eq!(
             out["handle"],
@@ -1163,22 +1513,58 @@ mod tests {
             h.targets(),
             [
                 "AWSEvents.CreateConnection",
+                "IAM.GetRole",
+                "IAM.CreateRole",
+                "IAM.PutRolePolicy",
                 "AWSEvents.CreateApiDestination",
                 "AWSEvents.PutRule",
                 "AWSEvents.PutTargets",
             ]
         );
-        for r in &h.requests {
-            assert_eq!(r.url, "https://events.eu-west-1.amazonaws.com/");
-            assert_eq!(r.method, "POST");
+        // EventBridge calls stay on the regional host; IAM rides GET Query
+        // calls on the global host, percent-encoded.
+        for i in [0usize, 4, 5, 6] {
+            assert_eq!(h.requests[i].url, "https://events.eu-west-1.amazonaws.com/", "{i}");
+            assert_eq!(h.requests[i].method, "POST", "{i}");
         }
+        for i in [1usize, 2, 3] {
+            assert_eq!(h.requests[i].method, "GET", "{i}");
+            assert!(
+                h.requests[i].url.starts_with("https://iam.amazonaws.com/?Action="),
+                "{}",
+                h.requests[i].url
+            );
+            assert!(
+                h.requests[i].url.contains("&Version=2010-05-08&"),
+                "{}",
+                h.requests[i].url
+            );
+            assert!(h.requests[i].body.is_empty(), "{i}");
+        }
+        assert_eq!(h.query_param(1, "RoleName"), INVOCATION_ROLE_NAME);
+        let trust: Value = serde_json::from_str(&h.query_param(2, "AssumeRolePolicyDocument")).unwrap();
+        assert_eq!(trust["Statement"][0]["Principal"]["Service"], "events.amazonaws.com");
+        assert_eq!(trust["Statement"][0]["Action"], "sts:AssumeRole");
+        assert_eq!(trust["Statement"][0]["Effect"], "Allow");
+        assert!(
+            h.query_param(2, "Description").contains("Lid"),
+            "{}",
+            h.query_param(2, "Description")
+        );
+        assert_eq!(h.query_param(3, "PolicyName"), INVOCATION_ROLE_POLICY_NAME);
+        let policy: Value = serde_json::from_str(&h.query_param(3, "PolicyDocument")).unwrap();
+        assert_eq!(policy["Statement"][0]["Action"], "events:InvokeApiDestination");
+        assert_eq!(
+            policy["Statement"][0]["Resource"],
+            "arn:aws:events:*:123456789012:api-destination/*"
+        );
         // The connection's API-key value is the marker only — never a secret.
         let auth = &h.body(0)["AuthParameters"]["ApiKeyAuthParameters"];
         assert_eq!(h.body(0)["AuthorizationType"], "API_KEY");
         assert_eq!(auth["ApiKeyName"], SECRET_HEADER);
         assert_eq!(auth["ApiKeyValue"], SECRET_MARKER);
         assert_eq!(
-            h.body(1),
+            h.body(4),
             json!({
                 "Name": "lid-reg-2-dest",
                 "ConnectionArn": "arn:aws:events:eu-west-1:123456789012:connection/lid-reg-2-conn",
@@ -1186,50 +1572,199 @@ mod tests {
                 "HttpMethod": "POST",
             })
         );
-        assert_eq!(h.body(1)["InvocationEndpoint"], ENDPOINT);
-        assert!(h.body(1).get("Endpoint").is_none(), "real member is InvocationEndpoint");
-        assert_eq!(h.body(2)["Name"], "lid-reg-2-rule");
-        assert_eq!(h.body(2)["EventPattern"], EVENT_PATTERN);
-        assert_eq!(h.body(2)["State"], "ENABLED");
-        assert_eq!(h.body(3)["Rule"], "lid-reg-2-rule");
-        assert_eq!(h.body(3)["Targets"][0]["Id"], TARGET_ID);
+        assert_eq!(h.body(4)["InvocationEndpoint"], ENDPOINT);
+        assert!(h.body(4).get("Endpoint").is_none(), "real member is InvocationEndpoint");
+        assert_eq!(h.body(5)["Name"], "lid-reg-2-rule");
+        assert_eq!(h.body(5)["EventPattern"], EVENT_PATTERN);
+        assert_eq!(h.body(5)["State"], "ENABLED");
+        assert_eq!(h.body(6)["Rule"], "lid-reg-2-rule");
+        assert_eq!(h.body(6)["Targets"][0]["Id"], TARGET_ID);
         assert_eq!(
-            h.body(3)["Targets"][0]["Arn"],
+            h.body(6)["Targets"][0]["Arn"],
             "arn:aws:events:eu-west-1:123456789012:api-destination/lid-reg-2-dest"
         );
+        assert_eq!(h.body(6)["Targets"][0]["RoleArn"], role_arn("aws"));
         assert!(!out.to_string().contains(SECRET_MARKER));
     }
 
     #[test]
-    fn register_derives_names_from_the_endpoint_url() {
-        let input = json!({ "region": "us-east-1", "webhook_url": ENDPOINT }).to_string();
+    fn register_with_existing_invocation_role_puts_policy_and_succeeds() {
+        let mut responses = vec![ok(&format!(
+            r#"{{"ConnectionArn":"{}"}}"#,
+            conn_arn("aws", "eu-west-1")
+        ))];
+        responses.extend(existing_role("aws"));
+        responses.extend([
+            ok(r#"{"ApiDestinationArn":"arn:d"}"#),
+            ok("{}"),
+            ok(r#"{"FailedEntryCount":0}"#),
+        ]);
+        let (out, h) = run("register", &register_input(), responses);
+        assert_eq!(out["status"], "installed", "{out}");
+        assert_eq!(
+            h.targets(),
+            [
+                "AWSEvents.CreateConnection",
+                "IAM.GetRole",
+                "IAM.PutRolePolicy",
+                "AWSEvents.CreateApiDestination",
+                "AWSEvents.PutRule",
+                "AWSEvents.PutTargets",
+            ]
+        );
+        assert_eq!(h.body(5)["Targets"][0]["RoleArn"], role_arn("aws"));
+    }
+
+    #[test]
+    fn register_get_role_access_denied_cleans_up_connection_only() {
         let (out, h) = run(
             "register",
-            &input,
+            &register_input(),
             vec![
-                ok(r#"{"ConnectionArn":"arn:c"}"#),
+                ok(&format!(r#"{{"ConnectionArn":"{}"}}"#, conn_arn("aws", "eu-west-1"))),
+                iam_err(403, "AccessDenied", "not authorized to perform: iam:GetRole"),
+                ok("{}"),
+            ],
+        );
+        assert_eq!(out["status"], "failed", "{out}");
+        assert_eq!(out["error_category"], "permission_denied");
+        assert_eq!(out["error"]["code"], "AccessDenied");
+        // Connection only: no destination/rule/target call, no role delete.
+        assert_eq!(
+            h.targets(),
+            [
+                "AWSEvents.CreateConnection",
+                "IAM.GetRole",
+                "AWSEvents.DeleteConnection"
+            ]
+        );
+    }
+
+    #[test]
+    fn register_create_role_access_denied_cleans_up_connection_only() {
+        let (out, h) = run(
+            "register",
+            &register_input(),
+            vec![
+                ok(&format!(r#"{{"ConnectionArn":"{}"}}"#, conn_arn("aws", "eu-west-1"))),
+                iam_err(404, "NoSuchEntity", "cannot be found"),
+                iam_err(403, "AccessDenied", "not authorized to perform: iam:CreateRole"),
+                ok("{}"),
+            ],
+        );
+        assert_eq!(out["status"], "failed", "{out}");
+        assert_eq!(out["error_category"], "permission_denied");
+        assert_eq!(out["error"]["code"], "AccessDenied");
+        assert_eq!(
+            h.targets(),
+            [
+                "AWSEvents.CreateConnection",
+                "IAM.GetRole",
+                "IAM.CreateRole",
+                "AWSEvents.DeleteConnection",
+            ]
+        );
+    }
+
+    #[test]
+    fn register_wrong_trust_existing_role_fails_before_policy_and_destination() {
+        // A role with our name trusting anyone else (the API-destinations
+        // service-linked role's trust, say) is not Lid's to rewrite.
+        let (out, h) = run(
+            "register",
+            &register_input(),
+            vec![
+                ok(&format!(r#"{{"ConnectionArn":"{}"}}"#, conn_arn("aws", "eu-west-1"))),
+                get_role_ok("aws", &trust_doc("apidestinations.events.amazonaws.com")),
+                ok("{}"),
+            ],
+        );
+        assert_eq!(out["status"], "failed", "{out}");
+        assert_eq!(out["error_category"], "validation_failed");
+        assert!(
+            out["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not trust events.amazonaws.com"),
+            "{out}"
+        );
+        assert_eq!(
+            h.targets(),
+            [
+                "AWSEvents.CreateConnection",
+                "IAM.GetRole",
+                "AWSEvents.DeleteConnection"
+            ],
+            "no PutRolePolicy, no destination"
+        );
+    }
+
+    #[test]
+    fn register_create_role_race_rereads_the_role_once() {
+        let (out, h) = run(
+            "register",
+            &register_input(),
+            vec![
+                ok(&format!(r#"{{"ConnectionArn":"{}"}}"#, conn_arn("aws", "eu-west-1"))),
+                iam_err(404, "NoSuchEntity", "cannot be found"),
+                iam_err(409, "EntityAlreadyExists", "already exists"),
+                get_role_ok("aws", &invocation_trust_document()),
+                put_role_policy_ok(),
                 ok(r#"{"ApiDestinationArn":"arn:d"}"#),
                 ok("{}"),
                 ok(r#"{"FailedEntryCount":0}"#),
             ],
         );
+        assert_eq!(out["status"], "installed", "{out}");
+        assert_eq!(
+            h.targets(),
+            [
+                "AWSEvents.CreateConnection",
+                "IAM.GetRole",
+                "IAM.CreateRole",
+                "IAM.GetRole",
+                "IAM.PutRolePolicy",
+                "AWSEvents.CreateApiDestination",
+                "AWSEvents.PutRule",
+                "AWSEvents.PutTargets",
+            ]
+        );
+        assert_eq!(h.body(7)["Targets"][0]["RoleArn"], role_arn("aws"));
+    }
+
+    #[test]
+    fn register_derives_names_from_the_endpoint_url() {
+        let input = json!({ "region": "us-east-1", "webhook_url": ENDPOINT }).to_string();
+        let mut responses = vec![ok(&format!(
+            r#"{{"ConnectionArn":"{}"}}"#,
+            conn_arn("aws", "us-east-1")
+        ))];
+        responses.extend(existing_role("aws"));
+        responses.extend([
+            ok(r#"{"ApiDestinationArn":"arn:d"}"#),
+            ok("{}"),
+            ok(r#"{"FailedEntryCount":0}"#),
+        ]);
+        let (out, h) = run("register", &input, responses);
+        assert_eq!(out["status"], "installed", "{out}");
         assert_eq!(out["handle"]["connection"], "lid-reg-2-conn");
         assert_eq!(h.body(0)["Name"], "lid-reg-2-conn");
     }
 
     #[test]
     fn register_failure_rolls_back_what_it_created() {
-        let (out, h) = run(
-            "register",
-            &register_input(),
-            vec![
-                ok(r#"{"ConnectionArn":"arn:c"}"#),
-                ok(r#"{"ApiDestinationArn":"arn:d"}"#),
-                err(403, "AccessDeniedException", "not allowed"),
-                ok("{}"),
-                ok("{}"),
-            ],
-        );
+        let mut responses = vec![ok(&format!(
+            r#"{{"ConnectionArn":"{}"}}"#,
+            conn_arn("aws", "eu-west-1")
+        ))];
+        responses.extend(existing_role("aws"));
+        responses.extend([
+            ok(r#"{"ApiDestinationArn":"arn:d"}"#),
+            err(403, "AccessDeniedException", "not allowed"),
+            ok("{}"),
+            ok("{}"),
+        ]);
+        let (out, h) = run("register", &register_input(), responses);
         assert_eq!(out["status"], "failed");
         assert_eq!(out["error_category"], "permission_denied");
         assert_eq!(out["error"]["code"], "AccessDeniedException");
@@ -1237,11 +1772,17 @@ mod tests {
             h.targets(),
             [
                 "AWSEvents.CreateConnection",
+                "IAM.GetRole",
+                "IAM.PutRolePolicy",
                 "AWSEvents.CreateApiDestination",
                 "AWSEvents.PutRule",
                 "AWSEvents.DeleteApiDestination",
                 "AWSEvents.DeleteConnection",
             ]
+        );
+        assert!(
+            !h.targets().iter().any(|t| t.contains("Role") && t.contains("Delete")),
+            "the shared invocation role is never deleted"
         );
     }
 
@@ -1547,29 +2088,33 @@ mod tests {
     #[test]
     fn register_retry_adopts_existing_connection_and_destination() {
         // Deterministic names: a retry after a crash finds both already there and
-        // adopts them by name instead of bricking on AlreadyExists.
-        let (out, h) = run(
-            "register",
-            &register_input(),
-            vec![
-                err(400, "ResourceAlreadyExistsException", "already exists"),
-                ok(
-                    r#"{"Connections":[{"Name":"lid-reg-2-conn","ConnectionArn":"arn:c"},{"Name":"lid-other-conn","ConnectionArn":"arn:x"}]}"#,
-                ),
-                err(400, "ResourceAlreadyExistsException", "already exists"),
-                ok(&format!(
-                    r#"{{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:d","InvocationEndpoint":"{ENDPOINT}"}}"#
-                )),
-                ok("{}"),
-                ok(r#"{"FailedEntryCount":0}"#),
-            ],
-        );
+        // adopts them by name instead of bricking on AlreadyExists. The adopted
+        // connection's ARN still drives the (idempotent) role ensure.
+        let mut responses = vec![
+            err(400, "ResourceAlreadyExistsException", "already exists"),
+            ok(&format!(
+                r#"{{"Connections":[{{"Name":"lid-reg-2-conn","ConnectionArn":"{}"}},{{"Name":"lid-other-conn","ConnectionArn":"arn:x"}}]}}"#,
+                conn_arn("aws", "eu-west-1")
+            )),
+        ];
+        responses.extend(existing_role("aws"));
+        responses.extend([
+            err(400, "ResourceAlreadyExistsException", "already exists"),
+            ok(&format!(
+                r#"{{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:d","InvocationEndpoint":"{ENDPOINT}"}}"#
+            )),
+            ok("{}"),
+            ok(r#"{"FailedEntryCount":0}"#),
+        ]);
+        let (out, h) = run("register", &register_input(), responses);
         assert_eq!(out["status"], "installed", "{out}");
         assert_eq!(
             h.targets(),
             [
                 "AWSEvents.CreateConnection",
                 "AWSEvents.ListConnections",
+                "IAM.GetRole",
+                "IAM.PutRolePolicy",
                 "AWSEvents.CreateApiDestination",
                 "AWSEvents.DescribeApiDestination",
                 "AWSEvents.PutRule",
@@ -1577,30 +2122,33 @@ mod tests {
             ]
         );
         assert_eq!(h.body(1), json!({ "NamePrefix": "lid-reg-2-conn" }));
-        assert_eq!(h.body(5)["Targets"][0]["Arn"], "arn:d");
+        assert_eq!(h.body(7)["Targets"][0]["Arn"], "arn:d");
+        assert_eq!(h.body(7)["Targets"][0]["RoleArn"], role_arn("aws"));
     }
 
     #[test]
     fn register_retry_recreates_a_destination_with_a_stale_endpoint() {
-        let (out, h) = run(
-            "register",
-            &register_input(),
-            vec![
-                ok(r#"{"ConnectionArn":"arn:c"}"#),
-                err(400, "ResourceAlreadyExistsException", "already exists"),
-                ok(
-                    r#"{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:old","InvocationEndpoint":"https://hooks.example.test/stale"}"#,
-                ),
-                ok("{}"),
-                ok(r#"{"ApiDestinationArn":"arn:new"}"#),
-                ok("{}"),
-                ok(r#"{"FailedEntryCount":0}"#),
-            ],
-        );
+        let mut responses = vec![ok(&format!(
+            r#"{{"ConnectionArn":"{}"}}"#,
+            conn_arn("aws", "eu-west-1")
+        ))];
+        responses.extend(existing_role("aws"));
+        responses.extend([
+            err(400, "ResourceAlreadyExistsException", "already exists"),
+            ok(
+                r#"{"Name":"lid-reg-2-dest","ApiDestinationArn":"arn:old","InvocationEndpoint":"https://hooks.example.test/stale"}"#,
+            ),
+            ok("{}"),
+            ok(r#"{"ApiDestinationArn":"arn:new"}"#),
+            ok("{}"),
+            ok(r#"{"FailedEntryCount":0}"#),
+        ]);
+        let (out, h) = run("register", &register_input(), responses);
         assert_eq!(out["status"], "installed", "{out}");
-        assert_eq!(h.targets()[3], "AWSEvents.DeleteApiDestination");
-        assert_eq!(h.targets()[4], "AWSEvents.CreateApiDestination");
-        assert_eq!(h.body(6)["Targets"][0]["Arn"], "arn:new");
+        assert_eq!(h.targets()[5], "AWSEvents.DeleteApiDestination");
+        assert_eq!(h.targets()[6], "AWSEvents.CreateApiDestination");
+        assert_eq!(h.body(8)["Targets"][0]["Arn"], "arn:new");
+        assert_eq!(h.body(8)["Targets"][0]["RoleArn"], role_arn("aws"));
     }
 
     #[test]
@@ -1636,6 +2184,9 @@ mod tests {
 
     #[test]
     fn register_in_aws_cn_uses_the_china_dns_suffix() {
+        // Partition aws-cn: EventBridge on amazonaws.com.cn, IAM on
+        // iam.cn-north-1.amazonaws.com.cn, and the policy/RoleArn carry the
+        // aws-cn partition.
         let input = json!({
             "target": "cn-north-1",
             "endpoint_url": ENDPOINT,
@@ -1646,20 +2197,77 @@ mod tests {
             "register",
             &input,
             vec![
-                ok(r#"{"ConnectionArn":"arn:c"}"#),
-                ok(r#"{"ApiDestinationArn":"arn:d"}"#),
+                ok(&format!(
+                    r#"{{"ConnectionArn":"{}"}}"#,
+                    conn_arn("aws-cn", "cn-north-1")
+                )),
+                iam_err(404, "NoSuchEntity", "cannot be found"),
+                create_role_ok("aws-cn"),
+                put_role_policy_ok(),
+                ok(&format!(
+                    r#"{{"ApiDestinationArn":"arn:aws-cn:events:cn-north-1:{}:api-destination/lid-reg-2-dest"}}"#,
+                    ACCOUNT
+                )),
                 ok("{}"),
                 ok(r#"{"FailedEntryCount":0}"#),
             ],
         );
         assert_eq!(out["status"], "installed", "{out}");
-        assert!(
-            h.requests
-                .iter()
-                .all(|r| r.url == "https://events.cn-north-1.amazonaws.com.cn/"),
-            "{:?}",
-            h.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+        for i in [0usize, 4, 5, 6] {
+            assert_eq!(h.requests[i].url, "https://events.cn-north-1.amazonaws.com.cn/", "{i}");
+        }
+        for i in [1usize, 2, 3] {
+            assert!(
+                h.requests[i]
+                    .url
+                    .starts_with("https://iam.cn-north-1.amazonaws.com.cn/?Action="),
+                "{}",
+                h.requests[i].url
+            );
+        }
+        let policy: Value = serde_json::from_str(&h.query_param(3, "PolicyDocument")).unwrap();
+        assert_eq!(
+            policy["Statement"][0]["Resource"],
+            "arn:aws-cn:events:*:123456789012:api-destination/*"
         );
+        assert_eq!(h.body(6)["Targets"][0]["RoleArn"], role_arn("aws-cn"));
+    }
+
+    #[test]
+    fn register_in_aws_us_gov_uses_the_gov_iam_endpoint() {
+        let input = json!({
+            "target": "us-gov-west-1",
+            "endpoint_url": ENDPOINT,
+            "registration_id": "reg-2",
+        })
+        .to_string();
+        let mut responses = vec![ok(&format!(
+            r#"{{"ConnectionArn":"{}"}}"#,
+            conn_arn("aws-us-gov", "us-gov-west-1")
+        ))];
+        responses.extend(existing_role("aws-us-gov"));
+        responses.extend([
+            ok(r#"{"ApiDestinationArn":"arn:d"}"#),
+            ok("{}"),
+            ok(r#"{"FailedEntryCount":0}"#),
+        ]);
+        let (out, h) = run("register", &input, responses);
+        assert_eq!(out["status"], "installed", "{out}");
+        for i in [1usize, 2] {
+            assert!(
+                h.requests[i]
+                    .url
+                    .starts_with("https://iam.us-gov.amazonaws.com/?Action="),
+                "{}",
+                h.requests[i].url
+            );
+        }
+        let policy: Value = serde_json::from_str(&h.query_param(2, "PolicyDocument")).unwrap();
+        assert_eq!(
+            policy["Statement"][0]["Resource"],
+            "arn:aws-us-gov:events:*:123456789012:api-destination/*"
+        );
+        assert_eq!(h.body(5)["Targets"][0]["RoleArn"], role_arn("aws-us-gov"));
     }
 
     #[test]
